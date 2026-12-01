@@ -8,13 +8,38 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The call's clock: when recording started, and the rate both legs are on.
+///
+/// Each leg is placed on this clock as its audio is heard, so the two channels
+/// of the recording line up in time.
+struct Clock {
+    rate: u32,
+    started: Mutex<Option<Instant>>,
+}
+
+impl Clock {
+    /// Time since recording started, or `None` before it has started.
+    fn elapsed(&self) -> Option<Duration> {
+        let started = (*self.started.lock().ok()?)?;
+        Some(started.elapsed())
+    }
+}
 
 /// Audio recorder that captures call audio to WAV files.
 ///
 /// Records both directions (TX and RX) into separate channels of a stereo WAV file,
 /// or as separate mono files.
+///
+/// The two channels share one clock. Each chunk of audio is placed at the
+/// moment it was heard, and silence fills any gap before it, so sample N of the
+/// left channel and sample N of the right are the same instant of the call. A
+/// side that is quiet (muted, or the other party not talking) still keeps its
+/// place on the timeline.
 pub struct CallRecorder {
     recording: Arc<AtomicBool>,
+    clock: Arc<Clock>,
     tx_samples: Arc<Mutex<Vec<i16>>>,
     rx_samples: Arc<Mutex<Vec<i16>>>,
     output_path: PathBuf,
@@ -30,6 +55,10 @@ impl CallRecorder {
     pub fn new(output_path: PathBuf, sample_rate: u32) -> Self {
         Self {
             recording: Arc::new(AtomicBool::new(false)),
+            clock: Arc::new(Clock {
+                rate: sample_rate,
+                started: Mutex::new(None),
+            }),
             tx_samples: Arc::new(Mutex::new(Vec::new())),
             rx_samples: Arc::new(Mutex::new(Vec::new())),
             output_path,
@@ -39,6 +68,9 @@ impl CallRecorder {
 
     /// Start recording.
     pub fn start(&self) {
+        if let Ok(mut started) = self.clock.started.lock() {
+            *started = Some(Instant::now());
+        }
         self.recording.store(true, Ordering::SeqCst);
         log::info!("Call recording started: {}", self.output_path.display());
     }
@@ -58,6 +90,7 @@ impl CallRecorder {
     pub fn tx_handle(&self) -> RecorderHandle {
         RecorderHandle {
             recording: self.recording.clone(),
+            clock: self.clock.clone(),
             samples: self.tx_samples.clone(),
         }
     }
@@ -66,6 +99,7 @@ impl CallRecorder {
     pub fn rx_handle(&self) -> RecorderHandle {
         RecorderHandle {
             recording: self.recording.clone(),
+            clock: self.clock.clone(),
             samples: self.rx_samples.clone(),
         }
     }
@@ -161,20 +195,50 @@ impl Drop for CallRecorder {
     }
 }
 
+/// Place a chunk of audio that was heard `elapsed` after recording started.
+///
+/// The chunk ends at `elapsed`, so it starts one chunk-length earlier. Silence
+/// fills any gap between the end of `buffer` and that start. A chunk that
+/// would start before `buffer` ends (it arrived late) is appended instead, so
+/// audio never overlaps and the leg never runs backwards in time.
+fn place(buffer: &mut Vec<i16>, rate: u32, elapsed: Duration, chunk: &[i16]) {
+    let end = (elapsed.as_secs_f64() * f64::from(rate)).round();
+    // A monotonic clock never gives a negative or NaN position, but the cast
+    // to an index must not panic or wrap if it ever did.
+    let end = if end.is_finite() && end > 0.0 {
+        end as usize
+    } else {
+        0
+    };
+    let start = end.saturating_sub(chunk.len());
+    if start > buffer.len() {
+        buffer.resize(start, 0);
+    }
+    buffer.extend_from_slice(chunk);
+}
+
 /// Handle for adding samples to a recorder from audio callbacks.
 #[derive(Clone)]
 pub struct RecorderHandle {
     recording: Arc<AtomicBool>,
+    clock: Arc<Clock>,
     samples: Arc<Mutex<Vec<i16>>>,
 }
 
 impl RecorderHandle {
-    /// Add samples if recording is active.
+    /// Add samples heard now, if recording is active.
     pub fn add_samples(&self, samples: &[i16]) {
         if self.recording.load(Ordering::Relaxed) {
-            if let Ok(mut buffer) = self.samples.lock() {
-                buffer.extend_from_slice(samples);
+            if let Some(elapsed) = self.clock.elapsed() {
+                self.add_samples_at(elapsed, samples);
             }
+        }
+    }
+
+    /// Add samples that were heard `elapsed` after recording started.
+    fn add_samples_at(&self, elapsed: Duration, samples: &[i16]) {
+        if let Ok(mut buffer) = self.samples.lock() {
+            place(&mut buffer, self.clock.rate, elapsed, samples);
         }
     }
 
@@ -298,5 +362,96 @@ mod tests {
 
         // Should succeed without creating file (or creating empty file)
         assert!(result.is_ok());
+    }
+
+    /// Read a stereo recording written by `write_wav` back as (left, right).
+    fn read_stereo(path: &PathBuf) -> (Vec<i16>, Vec<i16>) {
+        let bytes = fs::read(path).expect("read wav");
+        let data = &bytes[44..];
+        let frames: Vec<i16> = data
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let left = frames.iter().step_by(2).copied().collect();
+        let right = frames.iter().skip(1).step_by(2).copied().collect();
+        (left, right)
+    }
+
+    #[test]
+    fn a_late_leg_is_padded_with_silence_to_the_time_it_was_heard() {
+        let dir = std::env::temp_dir().join("rtp_engine_test");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("test_aligned_late.wav");
+
+        let recorder = CallRecorder::new(path.clone(), 8000);
+        recorder.start();
+        // Local speech ends 10 ms in; remote speech ends at 510 ms.
+        recorder
+            .tx_handle()
+            .add_samples_at(Duration::from_millis(10), &[1000; 80]);
+        recorder
+            .rx_handle()
+            .add_samples_at(Duration::from_millis(510), &[2000; 80]);
+        recorder.stop().expect("stop");
+
+        let (left, right) = read_stereo(&path);
+        assert_eq!(left.len(), right.len(), "legs must be the same length");
+        assert_eq!(left.len(), 4080);
+        assert!(left[..80].iter().all(|&s| s == 1000));
+        assert!(left[80..].iter().all(|&s| s == 0));
+        assert!(
+            right[..4000].iter().all(|&s| s == 0),
+            "remote starts silent"
+        );
+        assert!(right[4000..4080].iter().all(|&s| s == 2000));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_chunk_that_arrives_late_is_appended_without_overlap() {
+        let dir = std::env::temp_dir().join("rtp_engine_test");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("test_aligned_overlap.wav");
+
+        let recorder = CallRecorder::new(path.clone(), 8000);
+        recorder.start();
+        let tx = recorder.tx_handle();
+        // First chunk ends at 100 ms (frame 800). The second is reported at
+        // 50 ms, which is before the first ended: it cannot go back in time,
+        // so it follows the first.
+        tx.add_samples_at(Duration::from_millis(100), &[1000; 80]);
+        tx.add_samples_at(Duration::from_millis(50), &[3000; 80]);
+        recorder.stop().expect("stop");
+
+        let (left, _) = read_stereo(&path);
+        assert_eq!(left.len(), 880);
+        assert!(left[..720].iter().all(|&s| s == 0));
+        assert!(left[720..800].iter().all(|&s| s == 1000));
+        assert!(left[800..].iter().all(|&s| s == 3000));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn audio_added_through_the_clock_is_placed_by_when_it_was_heard() {
+        let dir = std::env::temp_dir().join("rtp_engine_test");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("test_aligned_clock.wav");
+
+        let recorder = CallRecorder::new(path.clone(), 8000);
+        let rx = recorder.rx_handle();
+        // Before start() nothing is recorded, so nothing is placed.
+        rx.add_samples(&[5000; 80]);
+        recorder.start();
+        std::thread::sleep(Duration::from_millis(50));
+        rx.add_samples(&[2000; 80]);
+        recorder.stop().expect("stop");
+
+        let (_, right) = read_stereo(&path);
+        // At least 50 ms passed before the chunk was heard, so its first
+        // sample cannot be placed before frame 400 (50 ms at 8 kHz).
+        let first_loud = right.iter().position(|&s| s != 0).expect("some audio");
+        assert!(first_loud >= 320, "heard too early at frame {first_loud}");
+        assert!(right.iter().all(|&s| s != 5000), "pre-start audio dropped");
+        let _ = fs::remove_file(&path);
     }
 }
