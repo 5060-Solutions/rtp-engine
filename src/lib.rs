@@ -54,6 +54,8 @@
 #![warn(rustdoc::missing_crate_level_docs)]
 
 pub mod audio_proc;
+#[cfg(feature = "device")]
+mod audio_tap;
 pub mod codec;
 pub mod error;
 pub mod jitter;
@@ -80,6 +82,8 @@ pub mod resample;
 mod session;
 
 // Re-exports for convenience
+#[cfg(feature = "device")]
+pub use audio_tap::{AudioTapFrame, AudioTapReceiver, AudioTapResampler, AudioTapSource};
 pub use codec::CodecType;
 pub use error::{Error, Result};
 pub use jitter::{JitterBuffer, JitterConfig, JitterMode, JitterStats};
