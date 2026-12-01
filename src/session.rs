@@ -23,6 +23,7 @@ use crate::rtp::RtpHeader;
 use crate::rtp::{RtpCounters, RtpStats, build_rtcp_rr, build_rtcp_sr};
 #[cfg(feature = "device")]
 use crate::rtp::{parse_rtp, parse_sequence, parse_timestamp};
+use crate::tone::{ToneConsumer, ToneInjector, ToneSpec};
 
 #[cfg(feature = "srtp")]
 use crate::srtp::SrtpContext;
@@ -89,6 +90,10 @@ pub struct MediaSession {
     voice: Arc<VoiceProcessor>,
     /// Discontinuous transmission, read by the TX thread before each packet.
     dtx: Arc<AtomicBool>,
+    /// The tone played into the call, if any. The outgoing stream (microphone
+    /// callback and keepalive) and the local playout each follow it with a
+    /// consumer of their own.
+    tone: Arc<ToneInjector>,
     /// Live audio taps, one per source. Published to by the RX and TX threads.
     #[cfg(feature = "device")]
     tap_remote: Arc<AudioTap>,
@@ -374,6 +379,11 @@ impl MediaSession {
         let muted = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
         let dtx = Arc::new(AtomicBool::new(false));
+        let tone = Arc::new(ToneInjector::new());
+        // One position for what is sent, shared by the microphone callback and
+        // the keepalive loop, which take turns; one for what is played here.
+        let outgoing_tone = tone.consumer();
+        let local_tone = tone.consumer();
         let ssrc: u32 = rand::random();
         let counters = RtpCounters::new(codec_type.name());
         let learned_remote: Arc<std::sync::Mutex<Option<SocketAddr>>> =
@@ -461,6 +471,7 @@ impl MediaSession {
             let tx_level_ref = tx_level.clone();
             let tx_voice = voice.clone();
             let tx_dtx = dtx.clone();
+            let tx_tone = outgoing_tone;
             let tx_tap = tap_mic.clone();
             let tx_tap_close = tap_mic.clone();
             std::thread::spawn(move || {
@@ -484,6 +495,7 @@ impl MediaSession {
                         tx_level_ref,
                         tx_voice,
                         tx_dtx,
+                        tx_tone,
                         tx_tap,
                     ) {
                         log::error!("Audio TX error: {}", e);
@@ -506,6 +518,7 @@ impl MediaSession {
             let rx_level_ref = rx_level.clone();
             let rx_voice = voice.clone();
             let rx_pt_ref = tx_payload_type.clone();
+            let rx_tone = local_tone;
             let rx_tap = tap_remote.clone();
             let rx_tap_close = tap_remote.clone();
             std::thread::spawn(move || {
@@ -523,6 +536,7 @@ impl MediaSession {
                         rx_output_device,
                         rx_level_ref,
                         rx_voice,
+                        rx_tone,
                         rx_tap,
                     ) {
                         log::error!("Audio RX error: {}", e);
@@ -563,6 +577,7 @@ impl MediaSession {
 
         Ok(Self {
             dtx,
+            tone,
             #[cfg(feature = "device")]
             tap_remote,
             #[cfg(feature = "device")]
@@ -654,6 +669,27 @@ impl MediaSession {
     pub fn set_dtx(&self, enabled: bool) -> bool {
         self.dtx.store(enabled, Ordering::Relaxed);
         self.codec == CodecType::G729
+    }
+
+    /// Play a short tone into the call, for example a recording consent beep.
+    ///
+    /// The tone is mixed into the outgoing audio after microphone processing
+    /// and before encoding, and into the local playback, so both parties hear
+    /// it. It is sent while the microphone is muted too. The two paths play
+    /// it from separate positions, so each hears all of it; the local one is
+    /// paced by the playout timer, not by incoming packets. A call recording
+    /// contains the tone on both channels. It replaces a tone already
+    /// playing. A tone without a repeat interval ends on its own; one
+    /// with a repeat interval plays until [`Self::stop_tone`]. It is rendered at
+    /// the codec's PCM rate, and has no effect in a session with no audio
+    /// threads (the `device` feature).
+    pub fn play_tone(&self, tone: ToneSpec) -> Result<()> {
+        self.tone.play(tone, self.codec.pcm_rate())
+    }
+
+    /// Stop the tone playing, if one is.
+    pub fn stop_tone(&self) {
+        self.tone.stop();
     }
 
     /// Send an RFC 4733 DTMF digit as telephone-event packets.
@@ -1031,6 +1067,7 @@ fn run_audio_tx(
     tx_level: Arc<AtomicU32>,
     voice: Arc<VoiceProcessor>,
     dtx: Arc<AtomicBool>,
+    tone: ToneConsumer,
     tap: Arc<AudioTap>,
 ) -> Result<()> {
     let host = crate::device::host();
@@ -1120,7 +1157,7 @@ fn run_audio_tx(
     ));
 
     // Silence PCM buffer for muted/keepalive packets (one packet of silence)
-    let silence_pcm: Vec<i16> = vec![0i16; samples_per_frame];
+    let mut silence_pcm: Vec<i16> = vec![0i16; samples_per_frame];
 
     let cb_running = running.clone();
     let cb_muted = muted.clone();
@@ -1128,6 +1165,7 @@ fn run_audio_tx(
     let cb_ts = ts.clone();
     let cb_encoder = encoder.clone();
     let cb_dtx = dtx.clone();
+    let mut cb_tone = tone.clone();
     let cb_socket = socket.clone();
     let cb_learned = learned_remote.clone();
     let cb_counters = counters.clone();
@@ -1164,6 +1202,9 @@ fn run_audio_tx(
                 // When muted, skip mic data processing but let keepalive task send silence
                 if cb_muted.load(Ordering::Relaxed) {
                     was_muted = true;
+                    // The keepalive loop is the one sending: follow the tone's
+                    // list so this path pins no old steps.
+                    cb_tone.keep_up();
                     return;
                 }
                 if was_muted {
@@ -1204,11 +1245,18 @@ fn run_audio_tx(
 
                     // Send exactly one packet's worth of samples per encode.
                     while pending.len() >= samples_per_frame {
-                        let pcm: Vec<i16> = pending.drain(..samples_per_frame).collect();
+                        let mut pcm: Vec<i16> = pending.drain(..samples_per_frame).collect();
 
-                        // Live-caption tap: the processed microphone audio as
-                        // the far end hears it. One atomic load when unused.
+                        // Live-caption tap: the processed microphone audio,
+                        // before any injected tone, so captions transcribe the
+                        // speaker and not the consent beep. One atomic load when
+                        // unused.
                         cb_tap.publish(codec_rate, &pcm);
+
+                        // The injected tone goes in after capture processing and
+                        // before the encoder, so the far end and the recording get
+                        // the same frame, and the codec sees the tone as signal.
+                        cb_tone.mix_into(&mut pcm);
 
                         // Record TX audio if recording is active
                         if let Ok(handle) = cb_recorder.lock() {
@@ -1304,6 +1352,8 @@ fn run_audio_tx(
     let keepalive_counters = counters.clone();
     let keepalive_encoder = encoder.clone();
     let keepalive_dtx = dtx;
+    let mut keepalive_tone = tone;
+    let keepalive_recorder = recorder_handle.clone();
     #[cfg(feature = "srtp")]
     let keepalive_srtp = _srtp.clone();
 
@@ -1326,6 +1376,7 @@ fn run_audio_tx(
                     return;
                 }
 
+                punch_frame(&mut silence_pcm);
                 let pt = payload_type.load(Ordering::Relaxed);
                 let packets = match keepalive_encoder.lock() {
                     Ok(mut tx) => {
@@ -1373,9 +1424,13 @@ fn run_audio_tx(
 
                 // Only send keepalive when muted (normal audio TX handles unmuted case)
                 if !keepalive_muted.load(Ordering::Relaxed) {
+                    // The microphone callback is the one sending: follow the
+                    // tone's list so this path pins no old steps.
+                    keepalive_tone.keep_up();
                     continue;
                 }
 
+                keepalive_frame(&mut silence_pcm, &mut keepalive_tone, &keepalive_recorder);
                 let pt = payload_type.load(Ordering::Relaxed);
                 let packets = match keepalive_encoder.lock() {
                     Ok(mut tx) => {
@@ -1418,6 +1473,34 @@ fn run_audio_tx(
     drop(stream);
     drop(rt); // Shutdown the TX runtime after stream is done
     Ok(())
+}
+
+/// One NAT punch frame: silence. The punch frames go out while the microphone
+/// callback may already be running, so they do not take the tone: a tone
+/// played in that window stays whole for the path that sends audio.
+#[cfg(feature = "device")]
+fn punch_frame(pcm: &mut [i16]) {
+    pcm.fill(0);
+}
+
+/// One muted keepalive frame: silence with the tone in it while one is
+/// playing, which is what carries the tone to the far end while the
+/// microphone is muted. A frame that carries the tone is also recorded on the
+/// TX channel, since the microphone callback records nothing while muted and
+/// the recording would otherwise lack the tone the far end heard.
+#[cfg(feature = "device")]
+fn keepalive_frame(
+    pcm: &mut [i16],
+    tone: &mut ToneConsumer,
+    recorder: &std::sync::Mutex<Option<RecorderHandle>>,
+) {
+    pcm.fill(0);
+    if tone.mix_into(pcm)
+        && let Ok(handle) = recorder.lock()
+        && let Some(rec) = handle.as_ref()
+    {
+        rec.add_samples(pcm);
+    }
 }
 
 /// The session's encoder, shared by the microphone callback and the
@@ -1528,6 +1611,7 @@ fn run_audio_rx(
     output_device_name: Option<String>,
     rx_level: Arc<AtomicU32>,
     voice: Arc<VoiceProcessor>,
+    mut tone: ToneConsumer,
     tap: Arc<AudioTap>,
 ) -> Result<()> {
     use std::collections::VecDeque;
@@ -1790,8 +1874,16 @@ fn run_audio_rx(
                     }
                     // Live-caption tap: one frame per playout tick, silence
                     // when the codec produced nothing, so a listener keeps
-                    // time through pauses. One atomic load when unused.
+                    // time through pauses. Before the local tone is mixed in,
+                    // so captions never transcribe the consent beep. One atomic
+                    // load when unused.
                     publish_playout_tick(&tap, codec_rate, &pcm, samples_per_packet);
+
+                    // The injected tone goes to the speaker and the recording. This
+                    // is the playout timer's frame, so the tone is paced by the
+                    // clock, not by packets: it plays through hold, one-way audio
+                    // and DTX gaps.
+                    mix_local_tone(&mut tone, samples_per_packet, &mut pcm);
                     if !pcm.is_empty() {
 
                         // Record RX audio if recording is active
@@ -1827,6 +1919,21 @@ fn run_audio_rx(
 
     drop(stream);
     Ok(())
+}
+
+/// Mix the local copy of the injected tone into one playout frame.
+///
+/// Called once per playout tick, whether or not a packet arrived. A tick with
+/// nothing decoded and no comfort noise yields an empty `pcm`; while a tone
+/// plays it is made into a frame of silence first, so the tone is heard
+/// through hold, one-way audio and DTX gaps alike. With no tone, `pcm` is left
+/// as it is.
+#[cfg(feature = "device")]
+fn mix_local_tone(tone: &mut ToneConsumer, samples_per_packet: usize, pcm: &mut Vec<i16>) {
+    if pcm.is_empty() && tone.is_active() {
+        pcm.resize(samples_per_packet, 0);
+    }
+    tone.mix_into(pcm);
 }
 
 /// Feed the remote tap for one playout tick: the decoded audio, or a frame of
@@ -2350,5 +2457,298 @@ mod tx_encoder_tests {
             .unwrap();
         assert!(resumed.1.marker);
         assert_eq!(resumed.1.timestamp, 1000 + 160 * resumed.0 as u32);
+    }
+}
+
+/// The injected tone on the transmit path: mixed into each frame after
+/// capture processing and before encoding, so it survives the codec and SRTP.
+#[cfg(all(test, feature = "device", feature = "srtp"))]
+mod tone_tx_tests {
+    use super::*;
+    use crate::codec::{create_decoder, create_encoder_with_dtx};
+    use crate::srtp::SrtpContext;
+    use std::time::Duration;
+
+    /// Twenty 20 ms frames of silence, with a 200 ms tone from frame 5 on.
+    const FRAMES: usize = 20;
+    const TONE_FRAMES: std::ops::Range<usize> = 5..15;
+
+    /// Send `FRAMES` frames of silence on `codec` under SRTP, the tone
+    /// injected as the capture callback does it, and return the decoded
+    /// loudness (RMS) of what the far end plays for each frame.
+    fn far_end_rms(codec: CodecType) -> Vec<f64> {
+        let (mut tx_srtp, key) = SrtpContext::generate().expect("generate");
+        let mut rx_srtp = SrtpContext::from_base64(&key).expect("rx context");
+        let tone = ToneInjector::new();
+        let mut outgoing = tone.consumer();
+        let mut tx = TxEncoder {
+            encoder: create_encoder_with_dtx(codec, false).unwrap(),
+            audio_end: None,
+        };
+        let mut decoder = create_decoder(codec).unwrap();
+        let (seq, ts) = (AtomicU16::new(1), AtomicU32::new(0));
+        let stride = codec.rtp_ticks_per_packet();
+        let mut rms = Vec::with_capacity(FRAMES);
+        for n in 0..FRAMES {
+            if n == TONE_FRAMES.start {
+                tone.play(
+                    ToneSpec::new(1400.0, Duration::from_millis(200), -15.0),
+                    codec.pcm_rate(),
+                )
+                .expect("play");
+            }
+            let mut pcm = vec![0i16; codec.pcm_samples_per_packet()];
+            outgoing.mix_into(&mut pcm);
+            let mut decoded = Vec::new();
+            for (_, bytes) in tx.packets(&pcm, &seq, &ts, stride, codec.payload_type(), 42) {
+                let protected = tx_srtp.protect_rtp(&bytes).expect("protect");
+                let plain = rx_srtp.unprotect_rtp(&protected).expect("unprotect");
+                let header = RtpHeader::parse(&plain).expect("header");
+                decoder.decode(&plain[header.header_length()..], &mut decoded);
+            }
+            let energy: f64 = decoded.iter().map(|s| f64::from(*s).powi(2)).sum();
+            rms.push((energy / decoded.len().max(1) as f64).sqrt());
+        }
+        rms
+    }
+
+    /// Full-length tone frames must be loud at the far end, and silent frames
+    /// silent. The frames at either edge of the tone are skipped: their fades
+    /// and the codec's own delay make them quieter.
+    fn assert_tone_heard(codec: CodecType) {
+        let rms = far_end_rms(codec);
+        for (n, level) in rms.iter().enumerate() {
+            if (7..13).contains(&n) {
+                assert!(*level > 2000.0, "{codec:?} frame {n}: rms {level:.0}");
+            } else if n < 4 || n > 16 {
+                assert!(*level < 300.0, "{codec:?} frame {n}: rms {level:.0}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tone_reaches_the_far_end_on_pcmu_under_srtp() {
+        assert_tone_heard(CodecType::Pcmu);
+    }
+
+    #[test]
+    fn the_tone_reaches_the_far_end_on_pcma_under_srtp() {
+        assert_tone_heard(CodecType::Pcma);
+    }
+
+    #[test]
+    fn the_tone_reaches_the_far_end_on_g722_under_srtp() {
+        assert_tone_heard(CodecType::G722);
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn the_tone_reaches_the_far_end_on_opus_under_srtp() {
+        assert_tone_heard(CodecType::Opus);
+    }
+
+    /// Muted, the far end hears only the keepalive's silence. With DTX on,
+    /// silence is not sent at all, so a tone has to be mixed in before the
+    /// encoder sees the frame or it never leaves the machine.
+    #[test]
+    fn a_muted_frame_with_the_tone_is_sent_under_dtx() {
+        let sent = |mut tone: Option<&mut ToneConsumer>| {
+            let mut tx = TxEncoder {
+                encoder: create_encoder_with_dtx(CodecType::G729, true).unwrap(),
+                audio_end: None,
+            };
+            let (seq, ts) = (AtomicU16::new(1), AtomicU32::new(0));
+            let mut count = 0;
+            for _ in 0..10 {
+                let mut silence = vec![0i16; 160];
+                if let Some(tone) = tone.as_deref_mut() {
+                    tone.mix_into(&mut silence);
+                }
+                count += tx.packets(&silence, &seq, &ts, 160, 18, 42).len();
+            }
+            count
+        };
+        let tone = ToneInjector::new();
+        let mut keepalive = tone.consumer();
+        tone.play(
+            ToneSpec::new(1400.0, Duration::from_millis(200), -15.0),
+            8000,
+        )
+        .unwrap();
+        assert_eq!(sent(Some(&mut keepalive)), 10, "every tone frame is sent");
+        assert!(sent(None) < 10, "silent frames are suppressed by DTX");
+    }
+}
+
+/// The local copy of the injected tone, mixed into each playout frame.
+#[cfg(all(test, feature = "device"))]
+mod tone_rx_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Run `ticks` playout ticks that decode nothing, as during hold,
+    /// one-way audio or a DTX gap, and return what is played.
+    fn silent_ticks(tone: &mut ToneConsumer, ticks: usize) -> Vec<i16> {
+        let mut played = Vec::new();
+        for _ in 0..ticks {
+            let mut pcm: Vec<i16> = Vec::with_capacity(160);
+            mix_local_tone(tone, 160, &mut pcm);
+            played.extend_from_slice(&pcm);
+        }
+        played
+    }
+
+    #[test]
+    fn the_tone_plays_through_ticks_with_no_packets() {
+        let injector = ToneInjector::new();
+        let mut local = injector.consumer();
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(200), -15.0);
+        injector.play(spec, 8000).unwrap();
+        let played = silent_ticks(&mut local, 10);
+        assert_eq!(played.len(), 1600, "a frame per tick, no packets needed");
+        assert!(played.iter().any(|s| *s > 4000), "the tone is audible");
+        // Then it is over: the idle ticks make no frame at all.
+        assert_eq!(silent_ticks(&mut local, 5).len(), 0);
+    }
+
+    #[test]
+    fn the_tone_is_added_to_decoded_audio() {
+        let injector = ToneInjector::new();
+        let mut local = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(200), -15.0),
+                8000,
+            )
+            .unwrap();
+        let mut pcm = vec![100i16; 160];
+        mix_local_tone(&mut local, 160, &mut pcm);
+        assert_eq!(pcm.len(), 160);
+        assert!(pcm.iter().any(|s| *s > 1000));
+    }
+
+    #[test]
+    fn without_a_tone_the_frame_is_untouched() {
+        let injector = ToneInjector::new();
+        let mut local = injector.consumer();
+        let mut empty: Vec<i16> = Vec::new();
+        mix_local_tone(&mut local, 160, &mut empty);
+        assert_eq!(empty.len(), 0);
+        let mut decoded = vec![7i16; 160];
+        mix_local_tone(&mut local, 160, &mut decoded);
+        assert!(decoded.iter().all(|s| *s == 7));
+    }
+
+    #[test]
+    fn a_repeating_tone_keeps_sounding_through_a_long_gap() {
+        let injector = ToneInjector::new();
+        let mut local = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(100), -15.0)
+                    .repeating(Duration::from_millis(500)),
+                8000,
+            )
+            .unwrap();
+        // Three seconds of nothing from the far end: six beeps.
+        let played = silent_ticks(&mut local, 150);
+        let beeps = played
+            .chunks(4000)
+            .filter(|half_second| half_second.iter().any(|s| *s != 0))
+            .count();
+        assert_eq!(beeps, 6);
+    }
+}
+
+/// The muted keepalive frame carries the tone to the far end and into the
+/// recording's TX channel; the NAT punch frames carry neither.
+#[cfg(all(test, feature = "device"))]
+mod tone_keepalive_tests {
+    use super::*;
+    use crate::recorder::CallRecorder;
+    use std::time::Duration;
+
+    fn recorder_in_use(name: &str) -> (CallRecorder, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("rtp-engine-{name}-{}.wav", rand::random::<u32>()));
+        let recorder = CallRecorder::new(path.clone(), 8000);
+        recorder.start();
+        (recorder, path)
+    }
+
+    /// The TX (left) channel of a 16-bit stereo WAV written by the recorder.
+    fn tx_channel(path: &std::path::Path) -> Vec<i16> {
+        let bytes = std::fs::read(path).expect("wav");
+        bytes[44..]
+            .chunks_exact(4)
+            .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn a_muted_frame_carrying_the_tone_is_recorded_on_the_tx_channel() {
+        let (recorder, path) = recorder_in_use("tone-tx");
+        let slot = std::sync::Mutex::new(Some(recorder.tx_handle()));
+        let injector = ToneInjector::new();
+        let mut keepalive = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(100), -15.0),
+                8000,
+            )
+            .unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..10 {
+            let mut frame = vec![7i16; 160];
+            keepalive_frame(&mut frame, &mut keepalive, &slot);
+            sent.extend(frame);
+        }
+        recorder.stop().expect("stop");
+        let recorded = tx_channel(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(recorded.len(), 800, "the five frames that carried the tone");
+        assert!(recorded.iter().any(|s| s.abs() > 3000));
+        assert_eq!(
+            recorded[..],
+            sent[..800],
+            "the recording holds what was sent"
+        );
+    }
+
+    #[test]
+    fn plain_keepalive_silence_is_not_recorded() {
+        let (recorder, path) = recorder_in_use("tone-none");
+        let slot = std::sync::Mutex::new(Some(recorder.tx_handle()));
+        let mut keepalive = ToneInjector::new().consumer();
+        for _ in 0..5 {
+            let mut frame = vec![7i16; 160];
+            keepalive_frame(&mut frame, &mut keepalive, &slot);
+            assert!(frame.iter().all(|s| *s == 0));
+        }
+        recorder.stop().expect("stop");
+        assert!(!path.exists(), "nothing was recorded");
+    }
+
+    #[test]
+    fn the_nat_punch_frames_are_silence_and_leave_the_tone_alone() {
+        let injector = ToneInjector::new();
+        let mut path = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(100), -15.0),
+                8000,
+            )
+            .unwrap();
+        let mut frame = vec![7i16; 160];
+        punch_frame(&mut frame);
+        assert!(frame.iter().all(|s| *s == 0));
+        // The tone is still whole for the path that carries it: it starts at
+        // its first sample.
+        let mut first = vec![0i16; 160];
+        path.mix_into(&mut first);
+        let mut fresh = injector.consumer();
+        let mut expected = vec![0i16; 160];
+        fresh.mix_into(&mut expected);
+        assert_eq!(first, expected);
     }
 }
