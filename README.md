@@ -52,8 +52,9 @@ rtp-engine = { version = "0.1", default-features = false, features = ["g711", "s
 ### Basic Media Session
 
 ```rust
-use rtp_engine::{MediaSession, CodecType};
+use rtp_engine::{MediaSession, CodecType, ToneSpec};
 use std::net::SocketAddr;
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -254,9 +255,15 @@ so both parties hear it. A tone with no repeat interval plays once;
   audio and silence suppression.
 - The audio threads never wait on a lock or allocate for the tone. A session
   that plays no tone pays one atomic load per frame.
+- A tone that is stopped or replaced fades out over 5 ms instead of cutting
+  mid-waveform.
 - **Recordings contain the tone on both channels.** The recorder is fed the
   same frames that are sent and played, so the consent tone is in the
-  recording as evidence of when it sounded. Nothing is done to keep it out.
+  recording as evidence of when it sounded. While the microphone is muted the
+  tone reaches the far end in the keepalive frames, and those frames are
+  recorded on the TX channel too, so the muted tone is in the recording as
+  well. (Unlike the microphone, muted silence is not recorded, so the TX
+  channel holds only those tone frames for the muted stretch.)
 
 ## Feature Flags
 
@@ -378,7 +385,6 @@ sequenceDiagram
 | `jitter` | Adaptive and fixed jitter buffer with loss concealment |
 | `device` | Cross-platform audio capture and playback |
 | `resample` | Sample rate conversion utilities |
-| `tone` | Short tones mixed into a live call (`MediaSession::play_tone`) |
 | `session` | High-level `MediaSession` that orchestrates everything |
 | `audio_proc` | Echo cancellation and noise suppression (opt-in) |
 

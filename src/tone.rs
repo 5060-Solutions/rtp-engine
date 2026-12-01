@@ -20,6 +20,13 @@
 //! allocates, so a tone is never dropped from a frame and a session that plays
 //! no tone pays one atomic load per frame.
 //!
+//! A path that is not producing frames (the microphone callback while muted,
+//! the keepalive loop while unmuted) calls `ToneConsumer::keep_up` on its own
+//! tick, so that it does not hold an old step alive.
+//!
+//! A tone that is stopped or replaced is faded out over 5 ms from where each
+//! path was in it, rather than cut mid-waveform.
+//!
 //! Each path has its own playback position, so the paths do not take slices
 //! of one another's tone. The outgoing path is read by two threads, the
 //! microphone callback and the keepalive loop, of which only one produces a
@@ -157,6 +164,9 @@ fn render_cycle(spec: &ToneSpec, rate: u32) -> Result<Vec<i16>> {
 struct Tone {
     cycle: Vec<i16>,
     repeat: bool,
+    /// The rate it was rendered at, which sets how many samples 5 ms is when
+    /// it is faded out.
+    rate: u32,
 }
 
 /// One step of what is playing: a tone, or silence after a stop. Steps form a
@@ -166,7 +176,10 @@ struct Node {
     /// Which step this is, counting from the idle first node. Wraps at 2^24,
     /// which is only compared for equality.
     seq: u32,
-    tone: Option<Tone>,
+    tone: Option<Arc<Tone>>,
+    /// The tone this step stopped or replaced, if one was playing. A path that
+    /// was partway through it fades it out over `RAMP` instead of cutting it.
+    fade_from: Option<Arc<Tone>>,
     next: OnceLock<Arc<Node>>,
 }
 
@@ -177,6 +190,11 @@ const SEQ_MASK: u32 = (1 << (64 - POSITION_BITS)) - 1;
 
 fn pack(seq: u32, position: usize) -> u64 {
     (u64::from(seq) << POSITION_BITS) | (position as u64 & POSITION_MASK)
+}
+
+/// The `seq` of the step before `seq`.
+fn previous(seq: u32) -> u32 {
+    seq.wrapping_sub(1) & SEQ_MASK
 }
 
 fn unpack(cursor: u64) -> (u32, usize) {
@@ -224,6 +242,7 @@ impl Default for ToneInjector {
         let idle = Arc::new(Node {
             seq: 0,
             tone: None,
+            fade_from: None,
             next: OnceLock::new(),
         });
         Self {
@@ -262,6 +281,7 @@ impl ToneInjector {
         let tone = Tone {
             cycle: render_cycle(&spec, rate)?,
             repeat: spec.repeat_every.is_some(),
+            rate,
         };
         self.publish(Some(tone));
         Ok(())
@@ -279,7 +299,8 @@ impl ToneInjector {
         }
         let node = Arc::new(Node {
             seq: control.tail.seq.wrapping_add(1) & SEQ_MASK,
-            tone,
+            tone: tone.map(Arc::new),
+            fade_from: control.tail.tone.clone(),
             next: OnceLock::new(),
         });
         // Only this side sets `next`, and only on the tail, once.
@@ -323,63 +344,130 @@ impl ToneConsumer {
         }
     }
 
-    /// Whether a tone is playing on this path right now.
+    /// The tone this path was partway through when the step it is now on
+    /// stopped or replaced it, if its fade-out has not been played yet.
+    fn fade_pending(&self, at: u32, position: usize) -> Option<&Tone> {
+        if at == self.node.seq || at != previous(self.node.seq) {
+            return None;
+        }
+        self.node
+            .fade_from
+            .as_deref()
+            .filter(|old| old.repeat || position < old.cycle.len())
+    }
+
+    /// Whether a tone, or the fade-out of one, is playing on this path right
+    /// now.
     #[must_use]
     pub(crate) fn is_active(&mut self) -> bool {
         self.follow();
+        let (at, position) = unpack(self.cursor.load(Ordering::Acquire));
+        if self.fade_pending(at, position).is_some() {
+            return true;
+        }
         let Some(tone) = &self.node.tone else {
             return false;
         };
-        let (seq, position) = unpack(self.cursor.load(Ordering::Acquire));
-        tone.repeat || seq != self.node.seq || position < tone.cycle.len()
+        tone.repeat || at != self.node.seq || position < tone.cycle.len()
     }
 
     /// Add this path's next stretch of the tone, if one is playing, into
-    /// `pcm`, saturating at full scale, and move the position on.
+    /// `pcm`, saturating at full scale, and move the position on. When the
+    /// tone was stopped or replaced, the first stretch also carries the old
+    /// tone's 5 ms fade-out, cut short if `pcm` is shorter than that. Returns
+    /// whether any tone was added.
     ///
     /// Called from the audio threads. Does not allocate and does not wait.
-    pub(crate) fn mix_into(&mut self, pcm: &mut [i16]) {
+    pub(crate) fn mix_into(&mut self, pcm: &mut [i16]) -> bool {
         self.follow();
-        let Some(tone) = &self.node.tone else {
-            return;
-        };
-        let len = tone.cycle.len();
         let seq = self.node.seq;
         // Claim the stretch first, then mix it: a clone on another thread
         // that claims in the meantime gets the stretch after it.
-        let start = loop {
+        let (start, fade_at) = loop {
             let current = self.cursor.load(Ordering::Acquire);
             let (at, position) = unpack(current);
-            let start = if at == seq { position } else { 0 };
-            if !tone.repeat && start >= len {
-                return;
-            }
-            let end = if tone.repeat {
-                (start + pcm.len()) % len
-            } else {
-                (start + pcm.len()).min(len)
+            let fresh = at != seq;
+            let start = if fresh { 0 } else { position };
+            let end = match &self.node.tone {
+                Some(tone) => {
+                    let len = tone.cycle.len();
+                    if !tone.repeat && start >= len {
+                        return false;
+                    }
+                    if tone.repeat {
+                        (start + pcm.len()) % len
+                    } else {
+                        (start + pcm.len()).min(len)
+                    }
+                }
+                // Nothing to play: the first claim only moves past the old
+                // tone's fade-out.
+                None if fresh => 0,
+                None => return false,
             };
+            let fade_at = self.fade_pending(at, position).map(|_| position);
             let claimed = pack(seq, end);
             if self
                 .cursor
                 .compare_exchange(current, claimed, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                break start;
+                break (start, fade_at);
             }
         };
-        let mut index = start;
-        for out in pcm.iter_mut() {
-            if index == len {
-                if !tone.repeat {
-                    break;
-                }
-                index = 0;
-            }
-            *out = out.saturating_add(tone.cycle[index]);
-            index += 1;
+        let mut carried = false;
+        if let (Some(old), Some(from)) = (self.node.fade_from.as_deref(), fade_at) {
+            carried |= fade_out(old, from, pcm);
         }
+        if let Some(tone) = &self.node.tone {
+            let len = tone.cycle.len();
+            let mut index = start;
+            for out in pcm.iter_mut() {
+                if index == len {
+                    if !tone.repeat {
+                        break;
+                    }
+                    index = 0;
+                }
+                let sample = tone.cycle[index];
+                carried |= sample != 0;
+                *out = out.saturating_add(sample);
+                index += 1;
+            }
+        }
+        carried
     }
+
+    /// Follow the list without mixing. The path that is not producing frames
+    /// calls this on its own tick (the microphone callback while muted, the
+    /// keepalive loop while unmuted), so that it does not hold an old step
+    /// alive and keep the control side from releasing it.
+    pub(crate) fn keep_up(&mut self) {
+        self.follow();
+    }
+}
+
+/// Add `old`'s next 5 ms from `position`, falling away to nothing, into `pcm`.
+/// Returns whether anything was added.
+fn fade_out(old: &Tone, position: usize, pcm: &mut [i16]) -> bool {
+    let len = old.cycle.len();
+    let fade = tone_samples(RAMP, old.rate).max(1);
+    let mut carried = false;
+    let mut index = position;
+    for (n, out) in pcm.iter_mut().take(fade).enumerate() {
+        if index >= len {
+            if !old.repeat {
+                break;
+            }
+            index = 0;
+        }
+        let gain = 0.5 + 0.5 * (std::f64::consts::PI * n as f64 / fade as f64).cos();
+        let sample = (f64::from(old.cycle[index]) * gain).round() as i16;
+        carried |= sample != 0;
+        *out = out.saturating_add(sample);
+        index += 1;
+    }
+    carried
 }
 
 /// Lock the control side. A poisoned lock still holds a valid list, so the
@@ -523,7 +611,11 @@ mod tests {
     }
 
     fn fixed(cycle: Vec<i16>, repeat: bool) -> Tone {
-        Tone { cycle, repeat }
+        Tone {
+            cycle,
+            repeat,
+            rate: EIGHT_K,
+        }
     }
 
     #[test]
@@ -638,8 +730,12 @@ mod tests {
         assert!(heard(&mut a, 2, 160).iter().any(|s| *s != 0));
         assert!(heard(&mut b, 1, 160).iter().any(|s| *s != 0));
         injector.stop();
-        assert!(heard(&mut a, 3, 160).iter().all(|s| *s == 0));
-        assert!(heard(&mut b, 3, 160).iter().all(|s| *s == 0));
+        // Each path fades out over 5 ms (40 samples at 8 kHz), then is silent.
+        let (tail_a, tail_b) = (heard(&mut a, 3, 160), heard(&mut b, 3, 160));
+        assert!(tail_a[..40].iter().any(|s| *s != 0));
+        assert!(tail_b[..40].iter().any(|s| *s != 0));
+        assert!(tail_a[40..].iter().all(|s| *s == 0));
+        assert!(tail_b[40..].iter().all(|s| *s == 0));
     }
 
     #[test]
@@ -670,9 +766,12 @@ mod tests {
         let spec = ToneSpec::new(500.0, Duration::from_millis(20), -15.0);
         injector.play(spec, EIGHT_K).unwrap();
         // The new tone starts from its first sample, whatever the old one's
-        // position was, and is 20 ms long.
+        // position was, and is 20 ms long. The old tone fades out under its
+        // first 5 ms and is gone after that.
         let pcm = heard(&mut consumer, 2, 160);
-        assert_eq!(pcm[..160], render_cycle(&spec, EIGHT_K).unwrap()[..]);
+        let new = render_cycle(&spec, EIGHT_K).unwrap();
+        assert_eq!(pcm[40..160], new[40..]);
+        assert_ne!(pcm[..40], new[..40], "the old tone fades out under it");
         assert!(pcm[160..].iter().all(|s| *s == 0));
     }
 
@@ -802,6 +901,99 @@ mod tests {
                 .is_err()
         );
         assert!(consumer.is_active(), "the playing tone carries on");
+    }
+
+    /// The audio path that is not producing frames (the microphone while
+    /// muted, the keepalive while unmuted) keeps up with the list, so it does
+    /// not hold published steps alive.
+    #[test]
+    fn an_idle_clone_does_not_pin_steps() {
+        let injector = ToneInjector::new();
+        let mut microphone = injector.consumer();
+        let mut keepalive = microphone.clone();
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(20), -15.0);
+        for _ in 0..1000 {
+            injector.play(spec, EIGHT_K).unwrap();
+            heard(&mut microphone, 1, 160);
+            keepalive.keep_up();
+        }
+        assert!(injector.steps_alive() <= 3, "{}", injector.steps_alive());
+        // The idle clone has not lost the tone: it carries on from the shared
+        // position when it takes over.
+        injector.play(spec, EIGHT_K).unwrap();
+        keepalive.keep_up();
+        assert!(heard(&mut keepalive, 1, 160).iter().any(|s| *s != 0));
+    }
+
+    /// Cutting a tone mid-waveform fades it over 5 ms from where it was, so
+    /// there is no click.
+    #[test]
+    fn stopping_fades_the_tone_out_over_five_milliseconds() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(200), -15.0);
+        injector.play(spec, EIGHT_K).unwrap();
+        let cycle = render_cycle(&spec, EIGHT_K).unwrap();
+        heard(&mut consumer, 2, 160);
+        injector.stop();
+        assert!(consumer.is_active(), "the fade is still to be played");
+        let tail = heard(&mut consumer, 1, 160);
+        assert_eq!(tail[0], cycle[320], "continues from where the tone was");
+        for (n, sample) in tail[..40].iter().enumerate() {
+            assert!(i32::from(*sample).abs() <= i32::from(cycle[320 + n]).abs());
+        }
+        assert!(i32::from(tail[39]).abs() < 300, "ends near silence");
+        assert!(tail[40..].iter().all(|s| *s == 0));
+        assert!(!consumer.is_active());
+    }
+
+    /// The two clones of an outgoing path share the fade: it is played once.
+    #[test]
+    fn a_fade_is_played_once_across_clones() {
+        let injector = ToneInjector::new();
+        let mut a = injector.consumer();
+        let mut b = a.clone();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(200), -15.0),
+                EIGHT_K,
+            )
+            .unwrap();
+        heard(&mut a, 2, 160);
+        injector.stop();
+        assert!(heard(&mut b, 1, 160).iter().any(|s| *s != 0));
+        assert!(heard(&mut a, 1, 160).iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn a_finished_tone_has_no_fade_to_play() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(20), -15.0),
+                EIGHT_K,
+            )
+            .unwrap();
+        heard(&mut consumer, 2, 160);
+        injector.stop();
+        assert!(!consumer.is_active());
+        assert!(heard(&mut consumer, 1, 160).iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn mixing_reports_whether_a_tone_was_added() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        let mut pcm = [0i16; 160];
+        assert!(!consumer.mix_into(&mut pcm));
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(200), -15.0),
+                EIGHT_K,
+            )
+            .unwrap();
+        assert!(consumer.mix_into(&mut pcm));
     }
 
     /// Two threads claiming stretches of one position, as the microphone and

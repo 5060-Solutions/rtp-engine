@@ -1138,6 +1138,9 @@ fn run_audio_tx(
                 // When muted, skip mic data processing but let keepalive task send silence
                 if cb_muted.load(Ordering::Relaxed) {
                     was_muted = true;
+                    // The keepalive loop is the one sending: follow the tone's
+                    // list so this path pins no old steps.
+                    cb_tone.keep_up();
                     return;
                 }
                 if was_muted {
@@ -1280,6 +1283,7 @@ fn run_audio_tx(
     let keepalive_encoder = encoder.clone();
     let keepalive_dtx = dtx;
     let mut keepalive_tone = tone;
+    let keepalive_recorder = recorder_handle.clone();
     #[cfg(feature = "srtp")]
     let keepalive_srtp = _srtp.clone();
 
@@ -1302,10 +1306,7 @@ fn run_audio_tx(
                     return;
                 }
 
-                // Silence, with the tone in it while one is playing: this is
-                // what carries the tone to the far end while muted.
-                silence_pcm.fill(0);
-                keepalive_tone.mix_into(&mut silence_pcm);
+                punch_frame(&mut silence_pcm);
                 let pt = payload_type.load(Ordering::Relaxed);
                 let packets = match keepalive_encoder.lock() {
                     Ok(mut tx) => {
@@ -1353,13 +1354,13 @@ fn run_audio_tx(
 
                 // Only send keepalive when muted (normal audio TX handles unmuted case)
                 if !keepalive_muted.load(Ordering::Relaxed) {
+                    // The microphone callback is the one sending: follow the
+                    // tone's list so this path pins no old steps.
+                    keepalive_tone.keep_up();
                     continue;
                 }
 
-                // Silence, with the tone in it while one is playing: this is
-                // what carries the tone to the far end while muted.
-                silence_pcm.fill(0);
-                keepalive_tone.mix_into(&mut silence_pcm);
+                keepalive_frame(&mut silence_pcm, &mut keepalive_tone, &keepalive_recorder);
                 let pt = payload_type.load(Ordering::Relaxed);
                 let packets = match keepalive_encoder.lock() {
                     Ok(mut tx) => {
@@ -1402,6 +1403,34 @@ fn run_audio_tx(
     drop(stream);
     drop(rt); // Shutdown the TX runtime after stream is done
     Ok(())
+}
+
+/// One NAT punch frame: silence. The punch frames go out while the microphone
+/// callback may already be running, so they do not take the tone: a tone
+/// played in that window stays whole for the path that sends audio.
+#[cfg(feature = "device")]
+fn punch_frame(pcm: &mut [i16]) {
+    pcm.fill(0);
+}
+
+/// One muted keepalive frame: silence with the tone in it while one is
+/// playing, which is what carries the tone to the far end while the
+/// microphone is muted. A frame that carries the tone is also recorded on the
+/// TX channel, since the microphone callback records nothing while muted and
+/// the recording would otherwise lack the tone the far end heard.
+#[cfg(feature = "device")]
+fn keepalive_frame(
+    pcm: &mut [i16],
+    tone: &mut ToneConsumer,
+    recorder: &std::sync::Mutex<Option<RecorderHandle>>,
+) {
+    pcm.fill(0);
+    if tone.mix_into(pcm)
+        && let Ok(handle) = recorder.lock()
+        && let Some(rec) = handle.as_ref()
+    {
+        rec.add_samples(pcm);
+    }
 }
 
 /// The session's encoder, shared by the microphone callback and the
@@ -2456,5 +2485,98 @@ mod tone_rx_tests {
             .filter(|half_second| half_second.iter().any(|s| *s != 0))
             .count();
         assert_eq!(beeps, 6);
+    }
+}
+
+/// The muted keepalive frame carries the tone to the far end and into the
+/// recording's TX channel; the NAT punch frames carry neither.
+#[cfg(all(test, feature = "device"))]
+mod tone_keepalive_tests {
+    use super::*;
+    use crate::recorder::CallRecorder;
+    use std::time::Duration;
+
+    fn recorder_in_use(name: &str) -> (CallRecorder, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("rtp-engine-{name}-{}.wav", rand::random::<u32>()));
+        let recorder = CallRecorder::new(path.clone(), 8000);
+        recorder.start();
+        (recorder, path)
+    }
+
+    /// The TX (left) channel of a 16-bit stereo WAV written by the recorder.
+    fn tx_channel(path: &std::path::Path) -> Vec<i16> {
+        let bytes = std::fs::read(path).expect("wav");
+        bytes[44..]
+            .chunks_exact(4)
+            .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn a_muted_frame_carrying_the_tone_is_recorded_on_the_tx_channel() {
+        let (recorder, path) = recorder_in_use("tone-tx");
+        let slot = std::sync::Mutex::new(Some(recorder.tx_handle()));
+        let injector = ToneInjector::new();
+        let mut keepalive = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(100), -15.0),
+                8000,
+            )
+            .unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..10 {
+            let mut frame = vec![7i16; 160];
+            keepalive_frame(&mut frame, &mut keepalive, &slot);
+            sent.extend(frame);
+        }
+        recorder.stop().expect("stop");
+        let recorded = tx_channel(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(recorded.len(), 800, "the five frames that carried the tone");
+        assert!(recorded.iter().any(|s| s.abs() > 3000));
+        assert_eq!(
+            recorded[..],
+            sent[..800],
+            "the recording holds what was sent"
+        );
+    }
+
+    #[test]
+    fn plain_keepalive_silence_is_not_recorded() {
+        let (recorder, path) = recorder_in_use("tone-none");
+        let slot = std::sync::Mutex::new(Some(recorder.tx_handle()));
+        let mut keepalive = ToneInjector::new().consumer();
+        for _ in 0..5 {
+            let mut frame = vec![7i16; 160];
+            keepalive_frame(&mut frame, &mut keepalive, &slot);
+            assert!(frame.iter().all(|s| *s == 0));
+        }
+        recorder.stop().expect("stop");
+        assert!(!path.exists(), "nothing was recorded");
+    }
+
+    #[test]
+    fn the_nat_punch_frames_are_silence_and_leave_the_tone_alone() {
+        let injector = ToneInjector::new();
+        let mut path = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(100), -15.0),
+                8000,
+            )
+            .unwrap();
+        let mut frame = vec![7i16; 160];
+        punch_frame(&mut frame);
+        assert!(frame.iter().all(|s| *s == 0));
+        // The tone is still whole for the path that carries it: it starts at
+        // its first sample.
+        let mut first = vec![0i16; 160];
+        path.mix_into(&mut first);
+        let mut fresh = injector.consumer();
+        let mut expected = vec![0i16; 160];
+        fresh.mix_into(&mut expected);
+        assert_eq!(first, expected);
     }
 }
