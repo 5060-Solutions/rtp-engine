@@ -5,14 +5,16 @@
 //!
 //! - [`AudioTapSource::Remote`] is the far end's audio as decoded, after the
 //!   jitter buffer: one frame per 20 ms playout tick, including concealed and
-//!   silent frames, as the speaker plays them.
+//!   silent frames, as the speaker plays them. A tick with nothing to decode
+//!   (the sender paused and the codec has no comfort noise) yields a frame of
+//!   zeros, so a listener's clock keeps time through pauses.
 //! - [`AudioTapSource::Microphone`] is the local audio after echo
 //!   cancellation, noise suppression and resampling to the codec rate, as
 //!   the far end hears it. Frames are not produced while the microphone is
 //!   muted.
 //!
 //! Frames are `i16` mono at the codec's PCM rate (8 kHz for G.711 and G.729,
-//! 48 kHz for Opus), and every frame carries its rate. A consumer that wants
+//! 16 kHz for G.722, 48 kHz for Opus), and every frame carries its rate. A consumer that wants
 //! another rate, such as 16 kHz for Whisper, resamples it on its own side.
 //!
 //! The audio threads never block on a listener. A frame goes into a bounded
@@ -26,7 +28,8 @@
 //! # Getting 16 kHz for Whisper
 //!
 //! Each source arrives at the codec's PCM rate, which is 8 kHz for G.711 and
-//! G.729 and 48 kHz for Opus; both [`AudioTapSource`]s use the same rate on a
+//! G.729, 16 kHz for G.722 (whose RTP clock is 8 kHz, but whose audio is not)
+//! and 48 kHz for Opus; both [`AudioTapSource`]s use the same rate on a
 //! given call. [`AudioTapResampler`] converts frames to any target rate, 16 kHz
 //! for speech recognition:
 //!
@@ -154,10 +157,27 @@ impl AudioTapResampler {
     }
 }
 
+/// Runs an audio thread's body and closes `tap` when it returns, errors or
+/// panics, so a listener's `recv` ends instead of waiting on a thread that is
+/// gone.
+pub(crate) fn run_closing_tap(tap: &Arc<AudioTap>, body: impl FnOnce()) {
+    struct CloseOnDrop<'a>(&'a AudioTap);
+    impl Drop for CloseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _guard = CloseOnDrop(tap);
+    body();
+}
+
 /// One tap, shared by a session's audio thread (which publishes) and its
 /// control side (which subscribes and unsubscribes).
 #[derive(Debug)]
 pub(crate) struct AudioTap {
+    /// Set once the audio thread feeding this tap has ended. A later
+    /// subscriber gets a stream that is already over. Guarded by `slot`.
+    closed: AtomicBool,
     /// Set while a subscriber exists. The publisher reads it first and does
     /// nothing else when it is clear.
     active: AtomicBool,
@@ -174,6 +194,7 @@ pub(crate) struct AudioTap {
 impl AudioTap {
     pub(crate) fn new() -> Self {
         Self {
+            closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             slot: Mutex::new(None),
             produced: AtomicU64::new(0),
@@ -189,8 +210,14 @@ impl AudioTap {
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = Some(tx);
-        self.active.store(true, Ordering::Release);
+        if self.closed.load(Ordering::Acquire) {
+            // Nothing will ever be published: `tx` drops here and the
+            // receiver reports the end of the stream at once.
+            drop(tx);
+        } else {
+            *slot = Some(tx);
+            self.active.store(true, Ordering::Release);
+        }
         AudioTapReceiver {
             rx,
             dropped: Arc::clone(&self.dropped),
@@ -206,6 +233,25 @@ impl AudioTap {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
         self.active.store(false, Ordering::Release);
+    }
+
+    /// End the tap for good: the audio thread feeding it has stopped. The
+    /// current listener's stream ends and any later subscription is already
+    /// over.
+    pub(crate) fn close(&self) {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.closed.store(true, Ordering::Release);
+        *slot = None;
+        self.active.store(false, Ordering::Release);
+    }
+
+    /// Publish a frame of silence, `len` samples long. Allocates only when a
+    /// subscriber exists.
+    pub(crate) fn publish_silence(&self, sample_rate: u32, len: usize) {
+        self.publish_with(sample_rate, || vec![0; len]);
     }
 
     /// Publish one packet's worth of samples. Copies them only if a subscriber
@@ -406,6 +452,91 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         tap.publish(8_000, &frame_of(2, 160));
         assert_eq!(rx.try_recv().expect("next frame").index, 1);
+    }
+
+    #[test]
+    fn a_silent_tick_publishes_a_frame_of_zeros() {
+        let tap = AudioTap::new();
+        let mut rx = tap.subscribe(4);
+        tap.publish_silence(16_000, 320);
+        let frame = rx.try_recv().expect("a silent frame");
+        assert_eq!(frame.sample_rate, 16_000);
+        assert_eq!(frame.samples, frame_of(0, 320));
+    }
+
+    #[test]
+    fn an_exiting_audio_thread_closes_the_tap() {
+        let tap = Arc::new(AudioTap::new());
+        let mut rx = tap.subscribe(4);
+        let thread_tap = Arc::clone(&tap);
+        // The body fails and returns, as a device error would end the thread.
+        std::thread::spawn(move || run_closing_tap(&thread_tap, || {}))
+            .join()
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        // A listener arriving afterwards gets a stream that is already over.
+        let mut late = tap.subscribe(4);
+        assert!(matches!(late.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn a_panicking_audio_thread_closes_the_tap() {
+        let tap = Arc::new(AudioTap::new());
+        let mut rx = tap.subscribe(4);
+        let thread_tap = Arc::clone(&tap);
+        let result = std::thread::spawn(move || {
+            run_closing_tap(&thread_tap, || panic!("device vanished"));
+        })
+        .join();
+        assert!(result.is_err());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn a_real_publisher_races_subscribe_unsubscribe_drop_and_close() {
+        use std::sync::atomic::AtomicBool;
+        let tap = Arc::new(AudioTap::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let publisher = {
+            let (tap, stop) = (Arc::clone(&tap), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let pcm = [3_i16; 160];
+                while !stop.load(Ordering::Relaxed) {
+                    tap.publish(8_000, &pcm);
+                    tap.publish_silence(8_000, 160);
+                }
+            })
+        };
+
+        for round in 0..300 {
+            let mut rx = tap.subscribe(1 + round % 3);
+            let mut last: Option<u64> = None;
+            for _ in 0..5 {
+                while let Ok(frame) = rx.try_recv() {
+                    assert!(last.is_none_or(|l| frame.index > l), "index went back");
+                    assert_eq!(frame.samples.len(), 160);
+                    last = Some(frame.index);
+                }
+                std::thread::yield_now();
+            }
+            match round % 3 {
+                0 => tap.unsubscribe(),
+                1 => drop(rx),
+                _ => {
+                    let replacement = tap.subscribe(2);
+                    drop(replacement);
+                }
+            }
+        }
+
+        tap.close();
+        let mut rx = tap.subscribe(2);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        stop.store(true, Ordering::Relaxed);
+        publisher.join().expect("publisher panicked");
+        let produced = tap.produced();
+        tap.publish(8_000, &[1; 160]);
+        assert_eq!(tap.produced(), produced, "closed tap produces nothing");
     }
 
     #[tokio::test]

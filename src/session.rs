@@ -462,30 +462,33 @@ impl MediaSession {
             let tx_voice = voice.clone();
             let tx_dtx = dtx.clone();
             let tx_tap = tap_mic.clone();
+            let tx_tap_close = tap_mic.clone();
             std::thread::spawn(move || {
-                if let Err(e) = run_audio_tx(
-                    tx_socket,
-                    remote_addr,
-                    ssrc,
-                    codec_type,
-                    tx_seq_ref,
-                    tx_ts_ref,
-                    tx_pt_ref,
-                    tx_muted,
-                    tx_running,
-                    encoder,
-                    tx_counters,
-                    tx_learned,
-                    tx_srtp_ctx,
-                    tx_recorder,
-                    tx_input_device,
-                    tx_level_ref,
-                    tx_voice,
-                    tx_dtx,
-                    tx_tap,
-                ) {
-                    log::error!("Audio TX error: {}", e);
-                }
+                crate::audio_tap::run_closing_tap(&tx_tap_close, || {
+                    if let Err(e) = run_audio_tx(
+                        tx_socket,
+                        remote_addr,
+                        ssrc,
+                        codec_type,
+                        tx_seq_ref,
+                        tx_ts_ref,
+                        tx_pt_ref,
+                        tx_muted,
+                        tx_running,
+                        encoder,
+                        tx_counters,
+                        tx_learned,
+                        tx_srtp_ctx,
+                        tx_recorder,
+                        tx_input_device,
+                        tx_level_ref,
+                        tx_voice,
+                        tx_dtx,
+                        tx_tap,
+                    ) {
+                        log::error!("Audio TX error: {}", e);
+                    }
+                });
             });
         }
 
@@ -504,24 +507,27 @@ impl MediaSession {
             let rx_voice = voice.clone();
             let rx_pt_ref = tx_payload_type.clone();
             let rx_tap = tap_remote.clone();
+            let rx_tap_close = tap_remote.clone();
             std::thread::spawn(move || {
-                if let Err(e) = run_audio_rx(
-                    rx_socket,
-                    codec_type,
-                    rx_pt_ref,
-                    rx_running,
-                    decoder,
-                    rx_counters,
-                    rx_learned,
-                    rx_srtp_ctx,
-                    rx_recorder,
-                    rx_output_device,
-                    rx_level_ref,
-                    rx_voice,
-                    rx_tap,
-                ) {
-                    log::error!("Audio RX error: {}", e);
-                }
+                crate::audio_tap::run_closing_tap(&rx_tap_close, || {
+                    if let Err(e) = run_audio_rx(
+                        rx_socket,
+                        codec_type,
+                        rx_pt_ref,
+                        rx_running,
+                        decoder,
+                        rx_counters,
+                        rx_learned,
+                        rx_srtp_ctx,
+                        rx_recorder,
+                        rx_output_device,
+                        rx_level_ref,
+                        rx_voice,
+                        rx_tap,
+                    ) {
+                        log::error!("Audio RX error: {}", e);
+                    }
+                });
             });
         }
 
@@ -903,13 +909,9 @@ impl MediaSession {
     /// subscribing again replaces the earlier one, whose stream then ends.
     #[cfg(feature = "device")]
     pub fn subscribe_audio_tap(&self, source: AudioTapSource, capacity: usize) -> AudioTapReceiver {
-        let receiver = self.tap(source).subscribe(capacity);
-        if !self.running.load(Ordering::Relaxed) {
-            // A stopped session produces nothing more: hand back a stream
-            // that is already over rather than one that waits forever.
-            self.tap(source).unsubscribe();
-        }
-        receiver
+        // A stopped session, or one whose audio thread has ended, closed its
+        // taps: the receiver comes back already ended, not waiting forever.
+        self.tap(source).subscribe(capacity)
     }
 
     /// Stop delivering one source. The receiver drains what is queued and
@@ -934,8 +936,8 @@ impl MediaSession {
         // caption task parked in `recv` would otherwise wait forever.
         #[cfg(feature = "device")]
         {
-            self.tap_remote.unsubscribe();
-            self.tap_mic.unsubscribe();
+            self.tap_remote.close();
+            self.tap_mic.close();
         }
         log::info!("Media session stopped");
     }
@@ -1786,6 +1788,10 @@ fn run_audio_rx(
                         // codecs produce nothing and the device plays silence.
                         decoder.comfort_noise(samples_per_packet, &mut pcm);
                     }
+                    // Live-caption tap: one frame per playout tick, silence
+                    // when the codec produced nothing, so a listener keeps
+                    // time through pauses. One atomic load when unused.
+                    publish_playout_tick(&tap, codec_rate, &pcm, samples_per_packet);
                     if !pcm.is_empty() {
 
                         // Record RX audio if recording is active
@@ -1794,11 +1800,6 @@ fn run_audio_rx(
                                 rec.add_samples(&pcm);
                             }
                         }
-
-                        // Live-caption tap: the decoded far-end audio after the
-                        // jitter buffer, as the speaker plays it. One atomic
-                        // load when unused.
-                        tap.publish(codec_rate, &pcm);
 
                         let f32_samples = i16_to_f32(&pcm);
                         // Calculate RX audio level (RMS) for level meter
@@ -1826,6 +1827,17 @@ fn run_audio_rx(
 
     drop(stream);
     Ok(())
+}
+
+/// Feed the remote tap for one playout tick: the decoded audio, or a frame of
+/// silence when the jitter buffer and the codec produced none.
+#[cfg(feature = "device")]
+fn publish_playout_tick(tap: &AudioTap, rate: u32, pcm: &[i16], samples_per_packet: usize) {
+    if pcm.is_empty() {
+        tap.publish_silence(rate, samples_per_packet);
+    } else {
+        tap.publish(rate, pcm);
+    }
 }
 
 /// Interarrival jitter for an RTCP receiver report: the microsecond estimate
@@ -2166,6 +2178,20 @@ mod tests {
         ));
         assert_eq!(mic.try_recv().expect("mic frame").samples[0], 2);
         session.stop();
+    }
+
+    /// A tick where nothing was decoded still gives the listener a frame.
+    #[cfg(feature = "device")]
+    #[test]
+    fn an_empty_playout_tick_publishes_silence_to_the_tap() {
+        let tap = AudioTap::new();
+        let mut rx = tap.subscribe(4);
+        publish_playout_tick(&tap, 8000, &[], 160);
+        publish_playout_tick(&tap, 8000, &[5; 160], 160);
+        let silent = rx.try_recv().expect("silent frame");
+        assert_eq!((silent.index, silent.samples), (0, vec![0; 160]));
+        let voiced = rx.try_recv().expect("voiced frame");
+        assert_eq!((voiced.index, voiced.samples[0]), (1, 5));
     }
 
     /// Starts a session, which spawns the capture and playback threads.
