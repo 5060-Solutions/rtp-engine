@@ -60,6 +60,7 @@ pub mod jitter;
 pub mod ports;
 pub mod rtp;
 pub mod stun;
+pub mod tone;
 
 #[cfg(feature = "srtp")]
 pub mod srtp;
@@ -91,6 +92,7 @@ pub use session::MediaSession;
 pub use stun::{
     DEFAULT_STUN_SERVERS, StunResult, discover as stun_discover, discover_public_address,
 };
+pub use tone::ToneSpec;
 
 #[cfg(feature = "srtp")]
 pub use srtp::SrtpContext;
