@@ -75,6 +75,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Mute/unmute microphone
     session.set_mute(true);
     session.set_mute(false);
+
+    // Play a short tone into the call, heard by both parties (for example a
+    // recording consent beep); `stop_tone()` ends a repeating one
+    session.play_tone(ToneSpec::new(1400.0, Duration::from_millis(200), -15.0))?;
     
     // Get real-time statistics
     let stats = session.stats();
@@ -355,6 +359,7 @@ sequenceDiagram
 | `jitter` | Adaptive and fixed jitter buffer with loss concealment |
 | `device` | Cross-platform audio capture and playback |
 | `resample` | Sample rate conversion utilities |
+| `tone` | Short tones mixed into a live call (`MediaSession::play_tone`) |
 | `session` | High-level `MediaSession` that orchestrates everything |
 | `audio_proc` | Echo cancellation and noise suppression (opt-in) |
 
