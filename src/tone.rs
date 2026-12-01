@@ -8,13 +8,28 @@
 //! cannot remove it, and to the local playback, so the user hears it too.
 //!
 //! Mixing is a saturating add of 16-bit PCM, so a loud frame clips at full
-//! scale rather than wrapping into noise. The audio threads never wait for the
-//! control side: `mix_into` skips a frame rather than block on
-//! a `play` that is swapping the tone in, and allocates nothing.
-//! The waveform is rendered on the control side, once per call to `play`.
+//! scale rather than wrapping into noise.
+//!
+//! # Threading
+//!
+//! The control side (`ToneInjector::play` and `stop`) renders
+//! the waveform once, on the caller's thread, and publishes it as a node at
+//! the end of a singly linked list. Each audio path owns a `ToneConsumer`
+//! that follows the list to the newest node with one atomic load per frame.
+//! A consumer never takes a lock, never waits for the control side and never
+//! allocates, so a tone is never dropped from a frame and a session that plays
+//! no tone pays one atomic load per frame.
+//!
+//! Each path has its own playback position, so the paths do not take slices
+//! of one another's tone. The outgoing path is read by two threads, the
+//! microphone callback and the keepalive loop, of which only one produces a
+//! given frame (mute decides which). They are clones of one consumer and share
+//! its position, so the tone carries on without a gap or a repeat when the
+//! microphone is muted or unmuted in the middle of it. The local playout has
+//! its own consumer and its own position.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -137,110 +152,239 @@ fn render_cycle(spec: &ToneSpec, rate: u32) -> Result<Vec<i16>> {
     Ok(cycle)
 }
 
-/// One tone being played: its rendered cycle and how far through it the
-/// audio side has got.
-#[derive(Debug, Default)]
-struct TonePlayer {
+/// A rendered tone: one cycle of samples, and whether it starts over.
+#[derive(Debug)]
+struct Tone {
     cycle: Vec<i16>,
-    position: usize,
     repeat: bool,
 }
 
-impl TonePlayer {
-    /// Add the tone into `pcm`, saturating at full scale. Returns `false` once
-    /// a tone that does not repeat has run out.
-    fn mix(&mut self, pcm: &mut [i16]) -> bool {
-        for out in pcm.iter_mut() {
-            if self.position == self.cycle.len() {
-                if !self.repeat {
-                    return false;
-                }
-                self.position = 0;
-            }
-            *out = out.saturating_add(self.cycle[self.position]);
-            self.position += 1;
+/// One step of what is playing: a tone, or silence after a stop. Steps form a
+/// singly linked list that only grows at the end.
+#[derive(Debug)]
+struct Node {
+    /// Which step this is, counting from the idle first node. Wraps at 2^24,
+    /// which is only compared for equality.
+    seq: u32,
+    tone: Option<Tone>,
+    next: OnceLock<Arc<Node>>,
+}
+
+/// Bits of a cursor holding the position; the rest hold the step's `seq`.
+const POSITION_BITS: u32 = 40;
+const POSITION_MASK: u64 = (1 << POSITION_BITS) - 1;
+const SEQ_MASK: u32 = (1 << (64 - POSITION_BITS)) - 1;
+
+fn pack(seq: u32, position: usize) -> u64 {
+    (u64::from(seq) << POSITION_BITS) | (position as u64 & POSITION_MASK)
+}
+
+fn unpack(cursor: u64) -> (u32, usize) {
+    (
+        (cursor >> POSITION_BITS) as u32,
+        (cursor & POSITION_MASK) as usize,
+    )
+}
+
+/// The ends of the list, held by the control side.
+#[derive(Debug)]
+struct Control {
+    /// The oldest step still kept alive. Steps behind every consumer are
+    /// released from here, so a consumer never frees one on the audio thread.
+    head: Arc<Node>,
+    tail: Arc<Node>,
+}
+
+impl Control {
+    /// Let go of steps no consumer holds any more. A step has one owner
+    /// (this head) only once every consumer has moved past it, and none can
+    /// reach it again since only the step before it, already released, points
+    /// to it.
+    fn prune(&mut self) {
+        while Arc::strong_count(&self.head) == 1 {
+            let Some(next) = self.head.next.get().cloned() else {
+                break;
+            };
+            self.head = next;
         }
-        true
     }
 }
 
-/// The tone slot shared between the control side, which plays and stops
-/// tones, and the audio threads, which mix them in.
+/// The tone shared between the control side, which plays and stops tones, and
+/// the audio paths, which each mix it in through a `ToneConsumer`.
 ///
 /// Created once per session. It does nothing until a tone is played.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ToneInjector {
-    /// Whether a tone is playing. The audio side reads this first, so a
-    /// session that never plays a tone pays one relaxed load per frame.
-    active: AtomicBool,
-    player: Mutex<Option<TonePlayer>>,
+    control: Mutex<Control>,
+}
+
+impl Default for ToneInjector {
+    fn default() -> Self {
+        let idle = Arc::new(Node {
+            seq: 0,
+            tone: None,
+            next: OnceLock::new(),
+        });
+        Self {
+            control: Mutex::new(Control {
+                head: idle.clone(),
+                tail: idle,
+            }),
+        }
+    }
 }
 
 impl ToneInjector {
-    /// An empty slot: no tone is playing.
+    /// An empty injector: no tone is playing.
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    /// A new audio path, with its own playback position. Clone the consumer
+    /// to share that position between threads that take turns. Create
+    /// consumers before the audio threads start.
+    #[must_use]
+    pub(crate) fn consumer(&self) -> ToneConsumer {
+        let control = lock(&self.control);
+        let node = control.tail.clone();
+        ToneConsumer {
+            cursor: Arc::new(AtomicU64::new(pack(node.seq, 0))),
+            node,
+        }
+    }
+
     /// Start `spec` at the PCM rate `rate`, replacing any tone playing now.
-    /// Renders the waveform here, on the caller's thread.
+    /// Every path starts it from the beginning at its next frame. Renders the
+    /// waveform here, on the caller's thread.
     pub(crate) fn play(&self, spec: ToneSpec, rate: u32) -> Result<()> {
-        let player = TonePlayer {
+        let tone = Tone {
             cycle: render_cycle(&spec, rate)?,
-            position: 0,
             repeat: spec.repeat_every.is_some(),
         };
-        let replaced = {
-            let mut slot = lock(&self.player);
-            let replaced = slot.replace(player);
-            self.active.store(true, Ordering::Release);
-            replaced
-        };
-        // Freed here, on the caller's thread, rather than under the lock.
-        drop(replaced);
+        self.publish(Some(tone));
         Ok(())
     }
 
     /// Stop the tone playing, if one is.
     pub(crate) fn stop(&self) {
-        let replaced = {
-            let mut slot = lock(&self.player);
-            self.active.store(false, Ordering::Release);
-            slot.take()
-        };
-        drop(replaced);
+        self.publish(None);
     }
 
-    /// Whether a tone is playing right now.
-    #[must_use]
-    pub(crate) fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-
-    /// Add the playing tone, if any, into `pcm`, saturating at full scale.
-    ///
-    /// Called from the audio threads. Does not allocate, and does not wait: if
-    /// the control side holds the slot at that moment, this frame goes out
-    /// without the tone. A tone that does not repeat is marked finished once it
-    /// has run out.
-    pub(crate) fn mix_into(&self, pcm: &mut [i16]) {
-        if !self.active.load(Ordering::Acquire) {
+    fn publish(&self, tone: Option<Tone>) {
+        let mut control = lock(&self.control);
+        if tone.is_none() && control.tail.tone.is_none() {
             return;
         }
-        let Ok(mut slot) = self.player.try_lock() else {
+        let node = Arc::new(Node {
+            seq: control.tail.seq.wrapping_add(1) & SEQ_MASK,
+            tone,
+            next: OnceLock::new(),
+        });
+        // Only this side sets `next`, and only on the tail, once.
+        let _ = control.tail.next.set(node.clone());
+        control.tail = node;
+        control.prune();
+    }
+
+    /// How many steps are alive. For tests.
+    #[cfg(test)]
+    fn steps_alive(&self) -> usize {
+        let control = lock(&self.control);
+        let mut count = 1;
+        let mut node = control.head.clone();
+        while let Some(next) = node.next.get().cloned() {
+            count += 1;
+            node = next;
+        }
+        count
+    }
+}
+
+/// One audio path's view of the tone, with its own playback position.
+///
+/// Cloning gives another handle on the same position, for threads that take
+/// turns producing the same stream.
+#[derive(Debug, Clone)]
+pub(crate) struct ToneConsumer {
+    node: Arc<Node>,
+    /// The step being played and how far through its cycle it is, shared by
+    /// the clones.
+    cursor: Arc<AtomicU64>,
+}
+
+impl ToneConsumer {
+    /// Move to the newest step. Clones and drops `Arc`s only; the control
+    /// side keeps every step alive until this has moved on.
+    fn follow(&mut self) {
+        while let Some(next) = self.node.next.get().cloned() {
+            self.node = next;
+        }
+    }
+
+    /// Whether a tone is playing on this path right now.
+    #[must_use]
+    pub(crate) fn is_active(&mut self) -> bool {
+        self.follow();
+        let Some(tone) = &self.node.tone else {
+            return false;
+        };
+        let (seq, position) = unpack(self.cursor.load(Ordering::Acquire));
+        tone.repeat || seq != self.node.seq || position < tone.cycle.len()
+    }
+
+    /// Add this path's next stretch of the tone, if one is playing, into
+    /// `pcm`, saturating at full scale, and move the position on.
+    ///
+    /// Called from the audio threads. Does not allocate and does not wait.
+    pub(crate) fn mix_into(&mut self, pcm: &mut [i16]) {
+        self.follow();
+        let Some(tone) = &self.node.tone else {
             return;
         };
-        let still_playing = slot.as_mut().is_some_and(|player| player.mix(pcm));
-        if !still_playing {
-            self.active.store(false, Ordering::Release);
+        let len = tone.cycle.len();
+        let seq = self.node.seq;
+        // Claim the stretch first, then mix it: a clone on another thread
+        // that claims in the meantime gets the stretch after it.
+        let start = loop {
+            let current = self.cursor.load(Ordering::Acquire);
+            let (at, position) = unpack(current);
+            let start = if at == seq { position } else { 0 };
+            if !tone.repeat && start >= len {
+                return;
+            }
+            let end = if tone.repeat {
+                (start + pcm.len()) % len
+            } else {
+                (start + pcm.len()).min(len)
+            };
+            let claimed = pack(seq, end);
+            if self
+                .cursor
+                .compare_exchange(current, claimed, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break start;
+            }
+        };
+        let mut index = start;
+        for out in pcm.iter_mut() {
+            if index == len {
+                if !tone.repeat {
+                    break;
+                }
+                index = 0;
+            }
+            *out = out.saturating_add(tone.cycle[index]);
+            index += 1;
         }
     }
 }
 
-/// Lock the slot from the control side. A poisoned lock still holds a valid
-/// tone, so the value is used as it is.
-fn lock(slot: &Mutex<Option<TonePlayer>>) -> MutexGuard<'_, Option<TonePlayer>> {
+/// Lock the control side. A poisoned lock still holds a valid list, so the
+/// value is used as it is.
+fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -367,78 +511,106 @@ mod tests {
         assert!(render_cycle(&ok(), EIGHT_K).is_ok());
     }
 
+    /// Everything the consumer mixes over `frames` frames of silence.
+    fn heard(consumer: &mut ToneConsumer, frames: usize, frame: usize) -> Vec<i16> {
+        let mut all = Vec::with_capacity(frames * frame);
+        for _ in 0..frames {
+            let mut pcm = vec![0i16; frame];
+            consumer.mix_into(&mut pcm);
+            all.extend_from_slice(&pcm);
+        }
+        all
+    }
+
+    fn fixed(cycle: Vec<i16>, repeat: bool) -> Tone {
+        Tone { cycle, repeat }
+    }
+
     #[test]
     fn mixing_saturates_at_full_scale() {
-        let mut player = TonePlayer {
-            cycle: vec![100, -100],
-            position: 0,
-            repeat: false,
-        };
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        injector.publish(Some(fixed(vec![100, -100], false)));
         let mut pcm = [i16::MAX - 10, i16::MIN + 10];
-        assert!(player.mix(&mut pcm));
+        consumer.mix_into(&mut pcm);
         assert_eq!(pcm, [i16::MAX, i16::MIN]);
     }
 
     #[test]
     fn mixing_adds_the_tone_onto_the_frame() {
-        let mut player = TonePlayer {
-            cycle: vec![7, -7, 3],
-            position: 0,
-            repeat: false,
-        };
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        injector.publish(Some(fixed(vec![7, -7, 3], false)));
         // The tone is three samples long, so it runs out inside this frame:
-        // the fourth sample is left as it was, and the tone reports finished.
+        // the fourth sample is left as it was, and the tone is then finished.
         let mut pcm = [1, 2, 3, 4];
-        assert!(!player.mix(&mut pcm));
+        consumer.mix_into(&mut pcm);
         assert_eq!(pcm, [8, -5, 6, 4]);
+        assert!(!consumer.is_active());
     }
 
     #[test]
-    fn an_idle_slot_leaves_the_frame_alone() {
+    fn an_idle_consumer_leaves_the_frame_alone() {
         let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
         let mut pcm = [5i16; 160];
-        injector.mix_into(&mut pcm);
+        consumer.mix_into(&mut pcm);
         assert!(pcm.iter().all(|s| *s == 5));
-        assert!(!injector.is_active());
+        assert!(!consumer.is_active());
     }
 
     #[test]
-    fn a_tone_plays_once_then_the_slot_goes_idle() {
+    fn a_tone_plays_once_then_the_path_goes_idle() {
         let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
         injector
             .play(
                 ToneSpec::new(1000.0, Duration::from_millis(20), -15.0),
                 EIGHT_K,
             )
             .unwrap();
-        assert!(injector.is_active());
+        assert!(consumer.is_active());
         let mut first = [0i16; 160];
-        injector.mix_into(&mut first);
+        consumer.mix_into(&mut first);
         assert!(first.iter().any(|s| *s != 0));
+        assert!(!consumer.is_active());
         let mut second = [0i16; 160];
-        injector.mix_into(&mut second);
+        consumer.mix_into(&mut second);
         assert!(second.iter().all(|s| *s == 0));
-        assert!(!injector.is_active());
     }
 
     #[test]
     fn a_repeating_tone_restarts_each_interval() {
         let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
         let spec = ToneSpec::new(1000.0, Duration::from_millis(20), -15.0)
             .repeating(Duration::from_millis(100));
         injector.play(spec, EIGHT_K).unwrap();
         let cycle = render_cycle(&spec, EIGHT_K).unwrap();
-        let mut pcm = vec![0i16; 1600];
-        injector.mix_into(&mut pcm);
+        // Frames that do not divide the cycle, so wrapping falls mid-frame.
+        let pcm = heard(&mut consumer, 20, 160);
         for (n, sample) in pcm.iter().enumerate() {
             assert_eq!(*sample, cycle[n % 800], "sample {n}");
         }
-        assert!(injector.is_active());
+        assert!(consumer.is_active());
+    }
+
+    #[test]
+    fn a_repeating_tone_wraps_mid_frame() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        injector.publish(Some(fixed(vec![1, 2, 3], true)));
+        let pcm = heard(&mut consumer, 4, 5);
+        assert_eq!(
+            pcm,
+            [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2]
+        );
     }
 
     #[test]
     fn stop_ends_the_tone_at_once() {
         let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
         injector
             .play(
                 ToneSpec::new(1000.0, Duration::from_millis(200), -15.0)
@@ -448,54 +620,167 @@ mod tests {
             .unwrap();
         injector.stop();
         let mut pcm = [0i16; 160];
-        injector.mix_into(&mut pcm);
+        consumer.mix_into(&mut pcm);
         assert!(pcm.iter().all(|s| *s == 0));
-        assert!(!injector.is_active());
+        assert!(!consumer.is_active());
+    }
+
+    #[test]
+    fn stopping_mid_tone_cuts_every_path_at_its_next_frame() {
+        let injector = ToneInjector::new();
+        let (mut a, mut b) = (injector.consumer(), injector.consumer());
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(200), -15.0),
+                EIGHT_K,
+            )
+            .unwrap();
+        assert!(heard(&mut a, 2, 160).iter().any(|s| *s != 0));
+        assert!(heard(&mut b, 1, 160).iter().any(|s| *s != 0));
+        injector.stop();
+        assert!(heard(&mut a, 3, 160).iter().all(|s| *s == 0));
+        assert!(heard(&mut b, 3, 160).iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn a_path_that_missed_a_whole_tone_hears_nothing_of_it() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        injector
+            .play(
+                ToneSpec::new(1000.0, Duration::from_millis(200), -15.0),
+                EIGHT_K,
+            )
+            .unwrap();
+        injector.stop();
+        assert!(heard(&mut consumer, 10, 160).iter().all(|s| *s == 0));
     }
 
     #[test]
     fn playing_again_replaces_the_tone() {
         let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
         injector
             .play(
                 ToneSpec::new(1000.0, Duration::from_millis(200), -15.0),
                 EIGHT_K,
             )
             .unwrap();
-        injector
-            .play(
-                ToneSpec::new(500.0, Duration::from_millis(20), -15.0),
-                EIGHT_K,
-            )
-            .unwrap();
-        let mut pcm = vec![0i16; 320];
-        injector.mix_into(&mut pcm);
-        assert!(pcm[160..].iter().all(|s| *s == 0), "the new tone is 20 ms");
+        heard(&mut consumer, 3, 160);
+        let spec = ToneSpec::new(500.0, Duration::from_millis(20), -15.0);
+        injector.play(spec, EIGHT_K).unwrap();
+        // The new tone starts from its first sample, whatever the old one's
+        // position was, and is 20 ms long.
+        let pcm = heard(&mut consumer, 2, 160);
+        assert_eq!(pcm[..160], render_cycle(&spec, EIGHT_K).unwrap()[..]);
+        assert!(pcm[160..].iter().all(|s| *s == 0));
     }
 
+    /// The transmit side and the local playout both mix from one injector.
+    /// Each must hear the whole tone, frame after frame, from the same start.
     #[test]
-    fn the_audio_side_skips_rather_than_wait_for_the_control_side() {
+    fn two_consumers_each_hear_the_whole_tone() {
         let injector = ToneInjector::new();
-        injector
-            .play(
-                ToneSpec::new(1000.0, Duration::from_millis(200), -15.0),
-                EIGHT_K,
-            )
-            .unwrap();
-        let held = injector.player.lock().unwrap();
-        let mut pcm = [0i16; 160];
-        injector.mix_into(&mut pcm);
+        let (mut outgoing, mut local) = (injector.consumer(), injector.consumer());
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(200), -15.0);
+        injector.play(spec, EIGHT_K).unwrap();
+        let cycle = render_cycle(&spec, EIGHT_K).unwrap();
+        let (mut out, mut loc) = (Vec::new(), Vec::new());
+        for _ in 0..10 {
+            let mut a = [0i16; 160];
+            let mut b = [0i16; 160];
+            outgoing.mix_into(&mut a);
+            local.mix_into(&mut b);
+            out.extend_from_slice(&a);
+            loc.extend_from_slice(&b);
+        }
+        assert!(out == cycle, "outgoing path heard a different tone");
+        assert!(loc == cycle, "local playout heard a different tone");
+    }
+
+    /// Microphone and keepalive take turns on the outgoing stream. Muting and
+    /// unmuting in the middle of the tone must not skip or repeat a sample.
+    #[test]
+    fn muting_and_unmuting_mid_tone_keeps_the_outgoing_tone_continuous() {
+        let injector = ToneInjector::new();
+        let mut microphone = injector.consumer();
+        let mut keepalive = microphone.clone();
+        let mut local = injector.consumer();
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(200), -15.0);
+        injector.play(spec, EIGHT_K).unwrap();
+        let cycle = render_cycle(&spec, EIGHT_K).unwrap();
+        let (mut out, mut loc) = (Vec::new(), Vec::new());
+        // Microphone for 2 frames, muted (keepalive) for 3, microphone again.
+        for frame in 0..10 {
+            let sender = if (2..5).contains(&frame) {
+                &mut keepalive
+            } else {
+                &mut microphone
+            };
+            out.extend(heard(sender, 1, 160));
+            loc.extend(heard(&mut local, 1, 160));
+        }
+        assert!(out == cycle, "outgoing tone has a gap or a repeat");
+        assert!(loc == cycle, "local playout tone was disturbed");
+    }
+
+    /// The audio side must not wait for, or lose a frame to, the control side.
+    #[test]
+    fn the_audio_side_does_not_wait_for_the_control_side() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(200), -15.0);
+        injector.play(spec, EIGHT_K).unwrap();
+        let cycle = render_cycle(&spec, EIGHT_K).unwrap();
+        // Hold the control side's lock for the whole tone, as a `play` that
+        // was taking its time would. A `try_lock` consumer would drop frames.
+        let held = lock(&injector.control);
+        let pcm = heard(&mut consumer, 10, 160);
         drop(held);
-        assert!(pcm.iter().all(|s| *s == 0));
-        assert!(
-            injector.is_active(),
-            "a skipped frame does not end the tone"
-        );
+        assert!(pcm == cycle, "a frame was lost to the control lock");
     }
 
     #[test]
-    fn an_invalid_spec_leaves_the_slot_unchanged() {
+    fn playing_and_stopping_with_no_audio_paths_left_is_harmless() {
         let injector = ToneInjector::new();
+        let consumer = injector.consumer();
+        let clone = consumer.clone();
+        drop(consumer);
+        drop(clone);
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(200), -15.0);
+        injector.play(spec, EIGHT_K).unwrap();
+        injector.stop();
+        injector.stop();
+        injector.play(spec, EIGHT_K).unwrap();
+        assert_eq!(injector.steps_alive(), 1, "nothing is kept for no one");
+    }
+
+    #[test]
+    fn steps_no_path_needs_are_released() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(20), -15.0);
+        for _ in 0..1000 {
+            injector.play(spec, EIGHT_K).unwrap();
+            heard(&mut consumer, 1, 160);
+        }
+        assert!(injector.steps_alive() <= 2, "{}", injector.steps_alive());
+    }
+
+    #[test]
+    fn a_stopped_tone_is_not_stacked_up_by_repeated_stops() {
+        let injector = ToneInjector::new();
+        let _consumer = injector.consumer();
+        for _ in 0..100 {
+            injector.stop();
+        }
+        assert_eq!(injector.steps_alive(), 1);
+    }
+
+    #[test]
+    fn an_invalid_spec_leaves_the_tone_unchanged() {
+        let injector = ToneInjector::new();
+        let mut consumer = injector.consumer();
         assert!(
             injector
                 .play(
@@ -504,6 +789,47 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(!injector.is_active());
+        assert!(!consumer.is_active());
+        let spec = ToneSpec::new(1000.0, Duration::from_millis(200), -15.0);
+        injector.play(spec, EIGHT_K).unwrap();
+        heard(&mut consumer, 1, 160);
+        assert!(
+            injector
+                .play(
+                    ToneSpec::new(0.0, Duration::from_millis(20), -15.0),
+                    EIGHT_K
+                )
+                .is_err()
+        );
+        assert!(consumer.is_active(), "the playing tone carries on");
+    }
+
+    /// Two threads claiming stretches of one position, as the microphone and
+    /// keepalive threads could at a mute toggle, never get the same stretch.
+    #[test]
+    fn threads_sharing_a_position_never_mix_the_same_stretch() {
+        let injector = ToneInjector::new();
+        let a = injector.consumer();
+        let b = a.clone();
+        let cycle: Vec<i16> = (1..=i16::MAX).take(20_000).collect();
+        injector.publish(Some(fixed(cycle.clone(), false)));
+        let run = |mut consumer: ToneConsumer| {
+            std::thread::spawn(move || {
+                let mut got = Vec::new();
+                loop {
+                    let mut pcm = [0i16; 7];
+                    consumer.mix_into(&mut pcm);
+                    if pcm[0] == 0 {
+                        return got;
+                    }
+                    got.extend(pcm.iter().copied().filter(|s| *s != 0));
+                }
+            })
+        };
+        let (ta, tb) = (run(a), run(b));
+        let mut all = ta.join().unwrap();
+        all.extend(tb.join().unwrap());
+        all.sort_unstable();
+        assert_eq!(all, cycle, "every sample exactly once");
     }
 }

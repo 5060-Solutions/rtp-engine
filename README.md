@@ -77,7 +77,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.set_mute(false);
 
     // Play a short tone into the call, heard by both parties (for example a
-    // recording consent beep); `stop_tone()` ends a repeating one
+    // recording consent beep); `stop_tone()` ends a repeating one. A call
+    // recording contains the tone on both channels (see "Tones" below).
     session.play_tone(ToneSpec::new(1400.0, Duration::from_millis(200), -15.0))?;
     
     // Get real-time statistics
@@ -238,6 +239,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Tones
+
+`MediaSession::play_tone` puts a short tone into a live call, for example a
+recording consent beep. It is mixed into the outgoing audio after microphone
+processing (also while the microphone is muted) and into the local playback,
+so both parties hear it. A tone with no repeat interval plays once;
+`ToneSpec::repeating` plays it every interval until `stop_tone()`.
+
+- The outgoing stream and the local playback each keep their own position in
+  the tone, so each hears all of it. The local tone is paced by the 20 ms
+  playout timer, not by incoming packets, and plays through hold, one-way
+  audio and silence suppression.
+- The audio threads never wait on a lock or allocate for the tone. A session
+  that plays no tone pays one atomic load per frame.
+- **Recordings contain the tone on both channels.** The recorder is fed the
+  same frames that are sent and played, so the consent tone is in the
+  recording as evidence of when it sounded. Nothing is done to keep it out.
 
 ## Feature Flags
 
