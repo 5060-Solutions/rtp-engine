@@ -60,7 +60,7 @@ jobs:
       # not in the repository. Locally they skip when absent; here
       # G729_REQUIRE_VECTORS makes that a failure, so they always run.
       - name: Cache G.729 test vectors
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .g729-vectors
           key: g729-vectors-${{ hashFiles('scripts/fetch-g729-vectors.sh') }}
