@@ -1762,33 +1762,11 @@ fn run_audio_rx(
                                 *lr = Some(from_addr);
                             }
 
-                            #[cfg(feature = "srtp")]
-                            let rtp_data: Vec<u8> = if let Some(ref srtp_ctx) = _srtp {
-                                match srtp_ctx.lock() {
-                                    Ok(mut ctx) => match ctx.unprotect_rtp(&buf[..len]) {
-                                        Ok(decrypted) => {
-                                            static UNPROTECT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                            let count = UNPROTECT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            if count == 0 {
-                                                log::info!("SRTP RX: first packet unprotected successfully (encrypted len={}, decrypted len={})", len, decrypted.len());
-                                            }
-                                            decrypted
-                                        }
-                                        Err(e) => {
-                                            // Debug: forged and replayed packets
-                                            // arrive at line rate.
-                                            log::debug!("SRTP unprotect failed: {}", e);
-                                            continue;
-                                        }
-                                    },
-                                    Err(_) => buf[..len].to_vec(),
-                                }
-                            } else {
-                                buf[..len].to_vec()
+                            let Some(rtp_data) =
+                                rx_datagram(&buf[..len], from_addr, _srtp.as_ref(), &counters)
+                            else {
+                                continue;
                             };
-
-                            #[cfg(not(feature = "srtp"))]
-                            let rtp_data: Vec<u8> = buf[..len].to_vec();
 
                             // Track stats
                             let seq = parse_sequence(&rtp_data);
@@ -1828,7 +1806,7 @@ fn run_audio_rx(
                                 // noise. The jitter buffer treats the skipped
                                 // sequence numbers as loss and conceals them.
                                 let expected_pt = payload_type.load(Ordering::Relaxed);
-                                if header.payload_type != expected_pt {
+                                if !is_audio_payload(header.payload_type, expected_pt, &counters) {
                                     if other_pts_seen.insert(header.payload_type) {
                                         log::info!(
                                             "Audio RX: ignoring RTP payload type {} ({} bytes); audio is on {}",
@@ -1864,6 +1842,19 @@ fn run_audio_rx(
                             decoder.conceal_loss(samples_per_packet, next, &mut pcm);
                         } else {
                             decoder.decode(&pkt.payload, &mut pcm);
+                            if pcm.is_empty() {
+                                let failures = counters.record_decode_failure();
+                                if crate::rtp::log_milestone(failures) {
+                                    log::warn!(
+                                        "Audio RX: {} packet(s) of {} did not decode ({} bytes this one)",
+                                        failures,
+                                        codec_type,
+                                        pkt.payload.len()
+                                    );
+                                }
+                            } else {
+                                counters.record_decoded(&pcm);
+                            }
                         }
                     } else {
                         // Nothing arrived. If the sender paused with comfort
@@ -1916,6 +1907,7 @@ fn run_audio_rx(
     });
 
     drop(stream);
+    log_rx_summary(&counters);
     Ok(())
 }
 
@@ -2061,6 +2053,100 @@ async fn run_rtcp(
             }
         }
     }
+}
+
+/// One datagram read from the RTP socket, through SRTP when the session has
+/// it: the plain RTP packet, or `None` when it was dropped. Every datagram is
+/// counted, and every drop by its reason, in `counters`; the first drop of
+/// each kind, and then only now and again, is logged at warn. Keys are never
+/// logged.
+#[cfg(any(feature = "device", test))]
+fn rx_datagram(
+    datagram: &[u8],
+    from: SocketAddr,
+    srtp: Option<&SharedSrtp>,
+    counters: &RtpCounters,
+) -> Option<Vec<u8>> {
+    counters.record_datagram(from);
+    #[cfg(feature = "srtp")]
+    if let Some(ctx) = srtp {
+        let Ok(mut ctx) = ctx.lock() else {
+            return Some(datagram.to_vec());
+        };
+        return match ctx.unprotect_rtp(datagram) {
+            Ok(plain) => {
+                if counters.packets_received.load(Ordering::Relaxed) == 0 {
+                    log::info!(
+                        "SRTP RX: first packet from {} unprotected ({} bytes, {} decrypted)",
+                        from,
+                        datagram.len(),
+                        plain.len()
+                    );
+                }
+                Some(plain)
+            }
+            Err(Error::SrtpReplay) => {
+                let n = counters.record_srtp_replay();
+                if crate::rtp::log_milestone(n) {
+                    log::warn!(
+                        "SRTP RX: {n} replayed or stale packet(s) dropped, last from {from}"
+                    );
+                }
+                None
+            }
+            Err(e) => {
+                let n = counters.record_srtp_auth_failure();
+                if crate::rtp::log_milestone(n) {
+                    log::warn!(
+                        "SRTP RX: {n} packet(s) from {from} dropped ({e}); the far end is \
+                         not encrypting with the key its SDP gave us"
+                    );
+                }
+                None
+            }
+        };
+    }
+    #[cfg(not(feature = "srtp"))]
+    let _ = srtp;
+    Some(datagram.to_vec())
+}
+
+/// Whether a packet with payload type `pt` is the session's audio
+/// (`expected`). Anything else is counted, by type, in `counters`.
+#[cfg(any(feature = "device", test))]
+fn is_audio_payload(pt: u8, expected: u8, counters: &RtpCounters) -> bool {
+    if pt == expected {
+        return true;
+    }
+    counters.record_other_payload_type(pt);
+    false
+}
+
+/// What became of everything the session received, logged as it ends: the
+/// one line that tells "nothing arrived" from "it did not authenticate",
+/// "it was on another payload type", "it did not decode" and "it was
+/// silence".
+#[cfg(feature = "device")]
+fn log_rx_summary(counters: &RtpCounters) {
+    let stats = counters.snapshot();
+    let rx = &stats.rx;
+    log::info!(
+        "Audio RX summary: {} datagrams (last from {}), {} SRTP auth failures, {} replays, \
+         {} RTP packets, {} on another payload type (last {}), {} decoded ({} silent), \
+         {} decode failures",
+        rx.datagrams,
+        rx.last_source
+            .map_or_else(|| "nowhere".to_string(), |a| a.to_string()),
+        rx.srtp_auth_failures,
+        rx.srtp_replays,
+        stats.packets_received,
+        rx.other_payload_type,
+        rx.last_other_payload_type
+            .map_or_else(|| "none".to_string(), |pt| pt.to_string()),
+        rx.decoded_frames,
+        rx.silent_frames,
+        rx.decode_failures,
+    );
 }
 
 #[cfg(test)]
@@ -2750,5 +2836,67 @@ mod tone_keepalive_tests {
         let mut expected = vec![0i16; 160];
         fresh.mix_into(&mut expected);
         assert_eq!(first, expected);
+    }
+
+    /// A plain RTP packet: version 2, `pt`, `seq`, fixed timestamp and SSRC.
+    #[cfg(feature = "srtp")]
+    fn plain_rtp(pt: u8, seq: u16) -> Vec<u8> {
+        let mut p = crate::rtp::RtpHeader::new(pt, seq, 4_000, 0x5151_5151).to_bytes();
+        p.extend_from_slice(&[0xAB; 40]);
+        p
+    }
+
+    /// The case of no far-end audio with packets arriving: SRTP on another
+    /// key. Every such datagram is counted and none reaches the decoder; the
+    /// right key passes, and a replay is counted apart from a bad key.
+    #[cfg(feature = "srtp")]
+    #[test]
+    fn datagrams_that_fail_srtp_are_counted_by_reason() {
+        let (mut sender, key) = SrtpContext::generate().unwrap();
+        let (_, other_key) = SrtpContext::generate().unwrap();
+        let relay: SocketAddr = "203.0.113.5:10004".parse().unwrap();
+        let counters = RtpCounters::new("opus");
+
+        let wrong: SharedSrtp = Arc::new(std::sync::Mutex::new(
+            SrtpContext::from_base64(&other_key).unwrap(),
+        ));
+        let first = sender.protect_rtp(&plain_rtp(111, 1)).unwrap();
+        assert!(rx_datagram(&first, relay, Some(&wrong), &counters).is_none());
+
+        let right: SharedSrtp = Arc::new(std::sync::Mutex::new(
+            SrtpContext::from_base64(&key).unwrap(),
+        ));
+        let plain = rx_datagram(&first, relay, Some(&right), &counters).expect("decrypted");
+        assert_eq!(plain, plain_rtp(111, 1));
+        assert!(rx_datagram(&first, relay, Some(&right), &counters).is_none());
+
+        let rx = counters.rx_diagnostics();
+        assert_eq!(rx.datagrams, 3);
+        assert_eq!(rx.srtp_auth_failures, 1);
+        assert_eq!(rx.srtp_replays, 1);
+        assert_eq!(rx.last_source, Some(relay));
+    }
+
+    /// Plain RTP passes through untouched and is counted as a datagram.
+    #[cfg(feature = "srtp")]
+    #[test]
+    fn plain_rtp_datagrams_pass_and_are_counted() {
+        let counters = RtpCounters::new("pcmu");
+        let from: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let packet = plain_rtp(0, 9);
+        assert_eq!(rx_datagram(&packet, from, None, &counters), Some(packet));
+        assert_eq!(counters.rx_diagnostics().datagrams, 1);
+    }
+
+    /// Only the negotiated audio payload type is audio; anything else is
+    /// counted with its type, so audio on an unexpected type shows up.
+    #[test]
+    fn packets_on_another_payload_type_are_counted() {
+        let counters = RtpCounters::new("opus");
+        assert!(is_audio_payload(111, 111, &counters));
+        assert!(!is_audio_payload(96, 111, &counters));
+        let rx = counters.rx_diagnostics();
+        assert_eq!(rx.other_payload_type, 1);
+        assert_eq!(rx.last_other_payload_type, Some(96));
     }
 }

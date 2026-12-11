@@ -23,7 +23,8 @@ mod stats;
 
 pub use header::{RtpHeader, RtpPacket};
 pub use rtcp::{RtcpPacket, build_rtcp_bye, build_rtcp_rr, build_rtcp_sr};
-pub use stats::{RtpCounters, RtpStats};
+pub(crate) use stats::log_milestone;
+pub use stats::{RtpCounters, RtpStats, RxDiagnostics};
 
 /// Parse an RTP packet header and return the payload type and payload data.
 ///
