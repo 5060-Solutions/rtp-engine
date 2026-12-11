@@ -81,6 +81,8 @@ pub use device::{
 pub mod recorder;
 pub mod resample;
 mod session;
+#[cfg(any(feature = "device", test))]
+mod tx_health;
 
 // Re-exports for convenience
 #[cfg(feature = "device")]
@@ -91,7 +93,7 @@ pub use jitter::{JitterBuffer, JitterConfig, JitterMode, JitterStats};
 pub use ports::RtpSockets;
 pub use recorder::{CallRecorder, RecorderHandle, generate_recording_filename};
 pub use resample::{f32_to_i16, i16_to_f32, resample_linear, resample_linear_i16};
-pub use rtp::{RtpStats, RxDiagnostics};
+pub use rtp::{RemoteReport, RtpStats, RxDiagnostics, RxQualitySnapshot, TxHealth};
 pub use session::MediaSession;
 pub use stun::{
     DEFAULT_STUN_SERVERS, StunResult, discover as stun_discover, discover_public_address,
