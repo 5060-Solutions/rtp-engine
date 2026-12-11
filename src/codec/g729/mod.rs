@@ -166,7 +166,7 @@ impl AudioEncoder for G729Encoder {
     /// untransmitted frame nothing.
     fn encode(&mut self, pcm: &[i16], output: &mut Vec<u8>) -> usize {
         let mut consumed = 0;
-        for frame in pcm.chunks_exact(FRAME_SAMPLES) {
+        for frame in pcm.as_chunks::<FRAME_SAMPLES>().0 {
             match self.inner.encode_frame(frame) {
                 Encoded::Speech(prm) => pack(&prm, output),
                 Encoded::Sid(prm) => pack_sid(prm, output),
@@ -182,7 +182,7 @@ impl AudioEncoder for G729Encoder {
     /// the audio, so the packet after it starts at its own timestamp.
     fn encode_packets(&mut self, pcm: &[i16], packets: &mut Vec<EncodedPacket>) {
         let mut open: Option<EncodedPacket> = None;
-        for (k, frame) in pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
+        for (k, frame) in pcm.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
             let offset = (k * FRAME_SAMPLES) as u32;
             let encoded = self.inner.encode_frame(frame);
             if encoded == Encoded::NotSent {
@@ -278,8 +278,7 @@ impl AudioDecoder for G729Decoder {
     /// 2-byte Annex B SID frame if there is one. Any other remainder is
     /// ignored.
     fn decode(&mut self, encoded: &[u8], output: &mut Vec<i16>) {
-        let frames = encoded.chunks_exact(FRAME_BYTES);
-        let rest = frames.remainder();
+        let (frames, rest) = encoded.as_chunks::<FRAME_BYTES>();
         for frame in frames {
             let out = self
                 .inner
@@ -463,7 +462,7 @@ mod api_tests {
             .copied()
             .collect();
         let (mut speech, mut sids, mut gaps) = (0, 0, 0);
-        for chunk in pcm.chunks_exact(FRAME_SAMPLES * 2) {
+        for chunk in pcm.as_chunks::<{ FRAME_SAMPLES * 2 }>().0 {
             let mut packets = Vec::new();
             enc.encode_packets(chunk, &mut packets);
             let mut end = 0;

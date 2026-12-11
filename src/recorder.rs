@@ -266,10 +266,10 @@ pub struct RecorderHandle {
 impl RecorderHandle {
     /// Add samples heard now, if recording is active.
     pub fn add_samples(&self, samples: &[i16]) {
-        if self.recording.load(Ordering::Relaxed) {
-            if let Some(elapsed) = self.clock.elapsed() {
-                self.add_samples_at(elapsed, samples);
-            }
+        if self.recording.load(Ordering::Relaxed)
+            && let Some(elapsed) = self.clock.elapsed()
+        {
+            self.add_samples_at(elapsed, samples);
         }
     }
 
@@ -407,7 +407,9 @@ mod tests {
         let bytes = fs::read(path).expect("read wav");
         let data = &bytes[44..];
         let frames: Vec<i16> = data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         let left = frames.iter().step_by(2).copied().collect();

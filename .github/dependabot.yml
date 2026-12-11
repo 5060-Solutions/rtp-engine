@@ -1,5 +1,5 @@
 # Weekly dependency PRs: minor and patch updates grouped into one PR on Monday;
-# majors come separately. The crate declares rust-version 1.85, so a bump that
+# majors come separately. The crate declares rust-version 1.89, so a bump that
 # needs a newer toolchain fails CI rather than landing silently.
 version: 2
 updates:

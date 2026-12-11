@@ -129,11 +129,11 @@ impl AudioCapture {
                 let mut found = None;
                 if let Ok(devices) = host.input_devices() {
                     for d in devices {
-                        if let Ok(desc) = d.description() {
-                            if desc.name() == name {
-                                found = Some(d);
-                                break;
-                            }
+                        if let Ok(desc) = d.description()
+                            && desc.name() == name
+                        {
+                            found = Some(d);
+                            break;
                         }
                     }
                 }
@@ -275,11 +275,11 @@ impl AudioPlayback {
                 let mut found = None;
                 if let Ok(devices) = host.output_devices() {
                     for d in devices {
-                        if let Ok(desc) = d.description() {
-                            if desc.name() == name {
-                                found = Some(d);
-                                break;
-                            }
+                        if let Ok(desc) = d.description()
+                            && desc.name() == name
+                        {
+                            found = Some(d);
+                            break;
                         }
                     }
                 }
