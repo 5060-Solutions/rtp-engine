@@ -3,8 +3,45 @@
 //! Implements RFC 3550 extended sequence number tracking with proper
 //! rollover handling for 16-bit sequence numbers.
 
-use std::sync::Arc;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// What became of everything the RTP socket received.
+///
+/// `packets_received` in [`RtpStats`] counts only packets that made it
+/// through SRTP. These say why the rest did not, and whether the audio that
+/// did decode carried any sound, so a call with no far-end audio shows which
+/// step lost it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RxDiagnostics {
+    /// Every datagram read from the RTP socket, before SRTP.
+    pub datagrams: u64,
+    /// Dropped: did not authenticate (wrong key or suite, or not SRTP).
+    pub srtp_auth_failures: u64,
+    /// Dropped: authenticated but already received or too old.
+    pub srtp_replays: u64,
+    /// Not the negotiated audio payload type: DTMF, comfort noise, or audio
+    /// on a payload type this session does not expect.
+    pub other_payload_type: u64,
+    /// The payload type of the last such packet.
+    pub last_other_payload_type: Option<u8>,
+    /// Audio packets the decoder turned into samples.
+    pub decoded_frames: u64,
+    /// Of those, frames that were digital silence: the far end is sending
+    /// packets, but no sound in them.
+    pub silent_frames: u64,
+    /// Audio packets the decoder could not decode.
+    pub decode_failures: u64,
+    /// Where the last datagram came from.
+    pub last_source: Option<SocketAddr>,
+}
+
+/// Whether the `n`th occurrence of a failure is worth a log line: the first,
+/// the 50th, and every 500th. A peer on the wrong key fails every packet.
+pub(crate) fn log_milestone(n: u64) -> bool {
+    n == 1 || n == 50 || (n > 0 && n.is_multiple_of(500))
+}
 
 /// RTP/RTCP statistics snapshot.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +64,8 @@ pub struct RtpStats {
     pub extended_highest_seq: u32,
     /// Number of sequence number rollovers.
     pub seq_cycles: u16,
+    /// What became of everything received.
+    pub rx: RxDiagnostics,
 }
 
 /// Thread-safe counters for tracking RTP statistics.
@@ -54,6 +93,16 @@ pub struct RtpCounters {
     initialized: Arc<AtomicBool>,
     /// Base (first) sequence number received.
     base_seq: Arc<AtomicU32>,
+    rx_datagrams: Arc<AtomicU64>,
+    rx_srtp_auth_failures: Arc<AtomicU64>,
+    rx_srtp_replays: Arc<AtomicU64>,
+    rx_other_payload_type: Arc<AtomicU64>,
+    /// The last other payload type plus one; zero for none.
+    rx_last_other_payload_type: Arc<AtomicU32>,
+    rx_decoded_frames: Arc<AtomicU64>,
+    rx_silent_frames: Arc<AtomicU64>,
+    rx_decode_failures: Arc<AtomicU64>,
+    rx_last_source: Arc<Mutex<Option<SocketAddr>>>,
 }
 
 impl RtpCounters {
@@ -71,7 +120,71 @@ impl RtpCounters {
             expected_packets: Arc::new(AtomicU64::new(0)),
             initialized: Arc::new(AtomicBool::new(false)),
             base_seq: Arc::new(AtomicU32::new(0)),
+            rx_datagrams: Arc::new(AtomicU64::new(0)),
+            rx_srtp_auth_failures: Arc::new(AtomicU64::new(0)),
+            rx_srtp_replays: Arc::new(AtomicU64::new(0)),
+            rx_other_payload_type: Arc::new(AtomicU64::new(0)),
+            rx_last_other_payload_type: Arc::new(AtomicU32::new(0)),
+            rx_decoded_frames: Arc::new(AtomicU64::new(0)),
+            rx_silent_frames: Arc::new(AtomicU64::new(0)),
+            rx_decode_failures: Arc::new(AtomicU64::new(0)),
+            rx_last_source: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// What became of everything received so far.
+    pub fn rx_diagnostics(&self) -> RxDiagnostics {
+        let last_pt = self.rx_last_other_payload_type.load(Ordering::Relaxed);
+        RxDiagnostics {
+            datagrams: self.rx_datagrams.load(Ordering::Relaxed),
+            srtp_auth_failures: self.rx_srtp_auth_failures.load(Ordering::Relaxed),
+            srtp_replays: self.rx_srtp_replays.load(Ordering::Relaxed),
+            other_payload_type: self.rx_other_payload_type.load(Ordering::Relaxed),
+            last_other_payload_type: last_pt.checked_sub(1).and_then(|pt| u8::try_from(pt).ok()),
+            decoded_frames: self.rx_decoded_frames.load(Ordering::Relaxed),
+            silent_frames: self.rx_silent_frames.load(Ordering::Relaxed),
+            decode_failures: self.rx_decode_failures.load(Ordering::Relaxed),
+            last_source: self.rx_last_source.lock().ok().and_then(|s| *s),
+        }
+    }
+
+    /// A datagram arrived on the RTP socket from `from`, before SRTP.
+    pub fn record_datagram(&self, from: SocketAddr) {
+        self.rx_datagrams.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut last) = self.rx_last_source.lock() {
+            *last = Some(from);
+        }
+    }
+
+    /// A datagram failed SRTP authentication. Returns how many have.
+    pub fn record_srtp_auth_failure(&self) -> u64 {
+        self.rx_srtp_auth_failures.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A datagram was an SRTP replay. Returns how many have been.
+    pub fn record_srtp_replay(&self) -> u64 {
+        self.rx_srtp_replays.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A packet carried payload type `pt`, not the audio one. Returns how
+    /// many have.
+    pub fn record_other_payload_type(&self, pt: u8) -> u64 {
+        self.rx_last_other_payload_type
+            .store(u32::from(pt) + 1, Ordering::Relaxed);
+        self.rx_other_payload_type.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// An audio packet decoded to `pcm`.
+    pub fn record_decoded(&self, pcm: &[i16]) {
+        self.rx_decoded_frames.fetch_add(1, Ordering::Relaxed);
+        if pcm.iter().all(|s| *s == 0) {
+            self.rx_silent_frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An audio packet did not decode. Returns how many have not.
+    pub fn record_decode_failure(&self) -> u64 {
+        self.rx_decode_failures.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Take a snapshot of the current statistics.
@@ -92,6 +205,7 @@ impl RtpCounters {
             codec_name: self.codec_name.clone(),
             extended_highest_seq: highest,
             seq_cycles: (highest >> 16) as u16,
+            rx: self.rx_diagnostics(),
         }
     }
 
@@ -164,6 +278,21 @@ impl RtpCounters {
         self.expected_packets.store(0, Ordering::Relaxed);
         self.initialized.store(false, Ordering::Relaxed);
         self.base_seq.store(0, Ordering::Relaxed);
+        for counter in [
+            &self.rx_datagrams,
+            &self.rx_srtp_auth_failures,
+            &self.rx_srtp_replays,
+            &self.rx_other_payload_type,
+            &self.rx_decoded_frames,
+            &self.rx_silent_frames,
+            &self.rx_decode_failures,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        self.rx_last_other_payload_type.store(0, Ordering::Relaxed);
+        if let Ok(mut last) = self.rx_last_source.lock() {
+            *last = None;
+        }
     }
 
     /// Get the extended highest sequence number (cycles << 16 | seq).
@@ -399,5 +528,47 @@ mod tests {
         // Expected: 0 to 6 = 7 packets
         // Lost: 7 - 5 = 2
         assert_eq!(stats.packets_lost, 2);
+    }
+
+    /// What happened to everything that arrived, so a call with no far-end
+    /// audio says why: nothing came, it did not authenticate, it was on
+    /// another payload type, it did not decode, or it decoded to silence.
+    #[test]
+    fn rx_diagnostics_count_every_way_a_datagram_can_end() {
+        let counters = RtpCounters::new("opus");
+        let relay: std::net::SocketAddr = "203.0.113.5:10004".parse().unwrap();
+        for _ in 0..3 {
+            counters.record_datagram(relay);
+        }
+        counters.record_srtp_auth_failure();
+        counters.record_srtp_replay();
+        counters.record_other_payload_type(96);
+        counters.record_decoded(&[0; 960]);
+        counters.record_decoded(&[0, 12, -40]);
+        counters.record_decode_failure();
+
+        let rx = counters.snapshot().rx;
+        assert_eq!(
+            rx,
+            RxDiagnostics {
+                datagrams: 3,
+                srtp_auth_failures: 1,
+                srtp_replays: 1,
+                other_payload_type: 1,
+                last_other_payload_type: Some(96),
+                decoded_frames: 2,
+                silent_frames: 1,
+                decode_failures: 1,
+                last_source: Some(relay),
+            }
+        );
+    }
+
+    /// The first failure, and then only now and again, is worth a log line:
+    /// a peer on the wrong key fails every packet, 50 a second.
+    #[test]
+    fn failures_are_logged_first_and_then_sparingly() {
+        let logged: Vec<u64> = (1..=2_000).filter(|n| log_milestone(*n)).collect();
+        assert_eq!(logged, vec![1, 50, 500, 1000, 1500, 2000]);
     }
 }
