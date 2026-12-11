@@ -2,7 +2,7 @@
 name = "rtp-engine"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 authors = ["5060 Solutions <josh@5060solutions.com>"]
 description = "A pure Rust RTP media engine with codecs, SRTP, and audio device abstraction"
 license = "MIT OR Apache-2.0"

@@ -35,7 +35,9 @@ fn vector_dir() -> Option<PathBuf> {
 fn read_words(dir: &std::path::Path, name: &str) -> Vec<i16> {
     let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| i16::from_le_bytes([b[0], b[1]]))
         .collect()
 }
@@ -64,8 +66,10 @@ fn check_encoder(name: &str) {
 
     let mut enc = G729Encoder::new();
     for (n, (input, expected)) in pcm
-        .chunks_exact(FRAME_SAMPLES)
-        .zip(serial.chunks_exact(SERIAL_WORDS))
+        .as_chunks::<FRAME_SAMPLES>()
+        .0
+        .iter()
+        .zip(serial.as_chunks::<SERIAL_WORDS>().0)
         .enumerate()
     {
         let mut out = Vec::new();
@@ -82,7 +86,7 @@ fn check_decoder(name: &str, pst: &str) {
 
     let mut dec = G729Decoder::new();
     let mut out = Vec::new();
-    for frame in serial.chunks_exact(SERIAL_WORDS) {
+    for frame in serial.as_chunks::<SERIAL_WORDS>().0 {
         match serial_to_payload(frame) {
             Some(payload) => dec.decode(&payload, &mut out),
             None => dec.conceal_loss(FRAME_SAMPLES, None, &mut out),
@@ -188,7 +192,13 @@ fn check_annex_b_encoder(input: &str, bitstream: &str) {
     let expected = annex_b_frames(&read_words(&dir, bitstream));
 
     let mut enc = G729Encoder::with_dtx();
-    for (n, (frame, expected)) in pcm.chunks_exact(FRAME_SAMPLES).zip(&expected).enumerate() {
+    for (n, (frame, expected)) in pcm
+        .as_chunks::<FRAME_SAMPLES>()
+        .0
+        .iter()
+        .zip(&expected)
+        .enumerate()
+    {
         let mut out = Vec::new();
         assert_eq!(enc.encode(frame, &mut out), FRAME_SAMPLES);
         let expected: &[u8] = match expected {

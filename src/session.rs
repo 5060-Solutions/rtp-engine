@@ -904,14 +904,14 @@ impl MediaSession {
         }
 
         // Stop and save
-        if let Ok(mut rec) = self.recorder.lock() {
-            if let Some(recorder) = rec.take() {
-                let path = recorder
-                    .stop()
-                    .map_err(|e| Error::device(format!("Recording save failed: {}", e)))?;
-                log::info!("Call recording stopped and saved");
-                return Ok(Some(path));
-            }
+        if let Ok(mut rec) = self.recorder.lock()
+            && let Some(recorder) = rec.take()
+        {
+            let path = recorder
+                .stop()
+                .map_err(|e| Error::device(format!("Recording save failed: {}", e)))?;
+            log::info!("Call recording stopped and saved");
+            return Ok(Some(path));
         }
 
         Ok(None)
@@ -1076,11 +1076,11 @@ fn run_audio_tx(
             let mut found = None;
             if let Ok(devices) = host.input_devices() {
                 for d in devices {
-                    if let Ok(desc) = d.description() {
-                        if desc.name() == name.as_str() {
-                            found = Some(d);
-                            break;
-                        }
+                    if let Ok(desc) = d.description()
+                        && desc.name() == name.as_str()
+                    {
+                        found = Some(d);
+                        break;
                     }
                 }
             }
@@ -1259,11 +1259,10 @@ fn run_audio_tx(
                         cb_tone.mix_into(&mut pcm);
 
                         // Record TX audio if recording is active
-                        if let Ok(handle) = cb_recorder.lock() {
-                            if let Some(ref rec) = *handle {
+                        if let Ok(handle) = cb_recorder.lock()
+                            && let Some(ref rec) = *handle {
                                 rec.add_samples(&pcm);
                             }
-                        }
 
                         let pt = cb_pt.load(Ordering::Relaxed);
                         let packets = match cb_encoder.lock() {
@@ -1308,7 +1307,7 @@ fn run_audio_tx(
                         let count = cb_mic_count.fetch_add(1, Ordering::Relaxed);
                         if !cb_first_logged.swap(true, Ordering::Relaxed) {
                             log::info!("Audio TX: first mic packet captured, rms={:.4}", rms);
-                        } else if count % 50 == 0 {
+                        } else if count.is_multiple_of(50) {
                             log::debug!(
                                 "Audio TX: sent {} mic packets, seq={}, rms={:.4}",
                                 count + 1,
@@ -1622,11 +1621,11 @@ fn run_audio_rx(
             let mut found = None;
             if let Ok(devices) = host.output_devices() {
                 for d in devices {
-                    if let Ok(desc) = d.description() {
-                        if desc.name() == name.as_str() {
-                            found = Some(d);
-                            break;
-                        }
+                    if let Ok(desc) = d.description()
+                        && desc.name() == name.as_str()
+                    {
+                        found = Some(d);
+                        break;
                     }
                 }
             }
@@ -1887,11 +1886,10 @@ fn run_audio_rx(
                     if !pcm.is_empty() {
 
                         // Record RX audio if recording is active
-                        if let Ok(handle) = recorder_handle.lock() {
-                            if let Some(ref rec) = *handle {
+                        if let Ok(handle) = recorder_handle.lock()
+                            && let Some(ref rec) = *handle {
                                 rec.add_samples(&pcm);
                             }
-                        }
 
                         let f32_samples = i16_to_f32(&pcm);
                         // Calculate RX audio level (RMS) for level meter
@@ -2680,7 +2678,9 @@ mod tone_keepalive_tests {
     fn tx_channel(path: &std::path::Path) -> Vec<i16> {
         let bytes = std::fs::read(path).expect("wav");
         bytes[44..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
             .collect()
     }
