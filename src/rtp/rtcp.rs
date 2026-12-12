@@ -127,6 +127,33 @@ pub fn build_rtcp_rr(
     highest_seq: u32,
     jitter: u32,
 ) -> Vec<u8> {
+    build_rtcp_rr_with_timing(
+        ssrc,
+        remote_ssrc,
+        loss_fraction,
+        cumulative_lost,
+        highest_seq,
+        jitter,
+        0,
+        0,
+    )
+}
+
+/// [`build_rtcp_rr`] with the last-SR fields filled in, so the far end can
+/// work out the round trip (RFC 3550 §6.4.1): `last_sr` is the middle 32 bits
+/// of the NTP timestamp of the last SR received from `remote_ssrc` (zero for
+/// none) and `delay_since_last_sr` the time since it arrived, in 1/65536 s.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rtcp_rr_with_timing(
+    ssrc: u32,
+    remote_ssrc: u32,
+    loss_fraction: u8,
+    cumulative_lost: u32,
+    highest_seq: u32,
+    jitter: u32,
+    last_sr: u32,
+    delay_since_last_sr: u32,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(32);
 
     // V=2, P=0, RC=1, PT=201 (RR)
@@ -152,13 +179,132 @@ pub fn build_rtcp_rr(
     // Interarrival jitter
     buf.extend_from_slice(&jitter.to_be_bytes());
 
-    // Last SR timestamp (0 for now)
-    buf.extend_from_slice(&0u32.to_be_bytes());
-
-    // Delay since last SR (0 for now)
-    buf.extend_from_slice(&0u32.to_be_bytes());
+    // Last SR timestamp and the delay since it arrived
+    buf.extend_from_slice(&last_sr.to_be_bytes());
+    buf.extend_from_slice(&delay_since_last_sr.to_be_bytes());
 
     buf
+}
+
+/// The middle 32 bits of the NTP timestamp of `time` (16.16 fixed-point
+/// seconds), the unit of an RTCP report block's LSR and DLSR fields.
+pub fn ntp_middle_32(time: std::time::SystemTime) -> u32 {
+    let since_epoch = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = since_epoch.as_secs() + 2_208_988_800;
+    let frac = (u64::from(since_epoch.subsec_nanos()) << 32) / 1_000_000_000;
+    (((secs & 0xFFFF) << 16) | (frac >> 16)) as u32
+}
+
+/// One report block of an SR or RR (RFC 3550 §6.4.1): what the reporter
+/// measured of the stream from `ssrc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportBlock {
+    /// The source this block reports on.
+    pub ssrc: u32,
+    /// Loss since the reporter's previous report, out of 256.
+    pub fraction_lost: u8,
+    /// Packets lost over the whole stream (signed 24 bits: duplicates can
+    /// make it negative).
+    pub cumulative_lost: i32,
+    /// Extended highest sequence number received.
+    pub highest_seq: u32,
+    /// Interarrival jitter, in RTP timestamp units.
+    pub jitter: u32,
+    /// Middle 32 bits of the NTP time of the last SR the reporter received.
+    pub last_sr: u32,
+    /// Delay between receiving that SR and sending this block, in 1/65536 s.
+    pub delay_since_last_sr: u32,
+}
+
+impl ReportBlock {
+    fn parse(b: &[u8]) -> Option<Self> {
+        let word = |i: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?))
+        };
+        let lost = word(4)?;
+        // Sign-extend the 24-bit cumulative loss.
+        let cumulative_lost = ((lost << 8) as i32) >> 8;
+        Some(Self {
+            ssrc: word(0)?,
+            fraction_lost: (lost >> 24) as u8,
+            cumulative_lost,
+            highest_seq: word(8)?,
+            jitter: word(12)?,
+            last_sr: word(16)?,
+            delay_since_last_sr: word(20)?,
+        })
+    }
+
+    /// The round trip this block shows, given when it arrived (`arrival`, in
+    /// the same NTP middle-32 units): `arrival - LSR - DLSR`. `None` when the
+    /// reporter has had no SR from us yet (LSR zero) or the result is
+    /// negative, which clock trouble or a stale block can produce.
+    pub fn round_trip(&self, arrival: u32) -> Option<std::time::Duration> {
+        if self.last_sr == 0 {
+            return None;
+        }
+        let units = arrival
+            .wrapping_sub(self.last_sr)
+            .wrapping_sub(self.delay_since_last_sr);
+        if units >= 0x8000_0000 {
+            return None;
+        }
+        Some(std::time::Duration::from_micros(
+            u64::from(units) * 1_000_000 / 65_536,
+        ))
+    }
+}
+
+/// What one compound RTCP datagram said: the SRs it carried (sender SSRC
+/// and the middle 32 bits of their NTP time) and every report block of its
+/// SRs and RRs. Packets of other types are skipped; a truncated packet ends
+/// the walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RtcpReports {
+    /// (sender SSRC, NTP middle 32 bits) of each SR.
+    pub sender_reports: Vec<(u32, u32)>,
+    /// (reporter SSRC, block) of every report block.
+    pub blocks: Vec<(u32, ReportBlock)>,
+}
+
+/// Walk a compound RTCP datagram (RFC 3550 §6.1) for its reports.
+pub fn parse_rtcp_reports(data: &[u8]) -> RtcpReports {
+    let mut out = RtcpReports::default();
+    let mut rest = data;
+    while rest.len() >= 8 {
+        if rest[0] >> 6 != 2 {
+            break;
+        }
+        let count = usize::from(rest[0] & 0x1F);
+        let pt = rest[1];
+        let len = (usize::from(u16::from_be_bytes([rest[2], rest[3]])) + 1) * 4;
+        let Some(packet) = rest.get(..len) else {
+            break;
+        };
+        let reporter = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let blocks_at = match pt {
+            200 if packet.len() >= 28 => {
+                let ntp_mid = u32::from_be_bytes([packet[10], packet[11], packet[12], packet[13]]);
+                out.sender_reports.push((reporter, ntp_mid));
+                Some(28)
+            }
+            201 => Some(8),
+            _ => None,
+        };
+        if let Some(at) = blocks_at {
+            for i in 0..count {
+                let start = at + i * 24;
+                match packet.get(start..start + 24).and_then(ReportBlock::parse) {
+                    Some(block) => out.blocks.push((reporter, block)),
+                    None => break,
+                }
+            }
+        }
+        rest = &rest[len..];
+    }
+    out
 }
 
 /// Build an RTCP BYE packet.
@@ -354,5 +500,96 @@ mod tests {
         // Length = 1
         let length = u16::from_be_bytes([bye[2], bye[3]]);
         assert_eq!(length, 1);
+    }
+
+    #[test]
+    fn rr_with_timing_carries_lsr_and_dlsr() {
+        let rr = build_rtcp_rr_with_timing(1, 2, 3, 4, 5, 6, 0xAABB_CCDD, 0x0001_8000);
+        assert_eq!(
+            u32::from_be_bytes([rr[24], rr[25], rr[26], rr[27]]),
+            0xAABB_CCDD
+        );
+        assert_eq!(
+            u32::from_be_bytes([rr[28], rr[29], rr[30], rr[31]]),
+            0x0001_8000
+        );
+        // The old builder leaves them zero.
+        let plain = build_rtcp_rr(1, 2, 3, 4, 5, 6);
+        assert_eq!(&plain[24..], &[0; 8]);
+    }
+
+    /// A compound SR + SDES from the far end: the SR's NTP time and its one
+    /// report block, with the sign of a negative cumulative loss kept.
+    #[test]
+    fn compound_reports_are_parsed() {
+        let mut sr = build_rtcp_sr(0xBBBB_BBBB, 10, 1600, 0);
+        // Turn it into an SR with one report block on our stream.
+        sr[0] = 0x81;
+        sr[2..4].copy_from_slice(&12u16.to_be_bytes());
+        let rr = build_rtcp_rr_with_timing(0, 0xAAAA_AAAA, 64, 0x00FF_FFFF, 900, 80, 77, 88);
+        sr.extend_from_slice(&rr[8..]);
+        let sdes = [0x81, 202, 0, 1, 0xBB, 0xBB, 0xBB, 0xBB];
+        let mut datagram = sdes.to_vec();
+        datagram.splice(0..0, sr.iter().copied());
+        let ntp_mid = u32::from_be_bytes([sr[10], sr[11], sr[12], sr[13]]);
+
+        let got = parse_rtcp_reports(&datagram);
+        assert_eq!(got.sender_reports, vec![(0xBBBB_BBBB, ntp_mid)]);
+        assert_eq!(got.blocks.len(), 1);
+        let (reporter, block) = got.blocks[0];
+        assert_eq!(reporter, 0xBBBB_BBBB);
+        assert_eq!(block.ssrc, 0xAAAA_AAAA);
+        assert_eq!(block.fraction_lost, 64);
+        assert_eq!(block.cumulative_lost, -1);
+        assert_eq!((block.highest_seq, block.jitter), (900, 80));
+        assert_eq!((block.last_sr, block.delay_since_last_sr), (77, 88));
+    }
+
+    #[test]
+    fn a_plain_rr_and_truncated_data_are_handled() {
+        let rr = build_rtcp_rr(0xCC, 0xAA, 0, 0, 1, 2);
+        let got = parse_rtcp_reports(&rr);
+        assert_eq!(got.blocks.len(), 1);
+        assert_eq!(got.sender_reports, Vec::<(u32, u32)>::new());
+        assert_eq!(parse_rtcp_reports(&rr[..20]), RtcpReports::default());
+        assert_eq!(parse_rtcp_reports(&[]), RtcpReports::default());
+    }
+
+    /// RTT = arrival - LSR - DLSR, in 1/65536 s.
+    #[test]
+    fn round_trip_from_a_report_block() {
+        let block = ReportBlock {
+            ssrc: 1,
+            fraction_lost: 0,
+            cumulative_lost: 0,
+            highest_seq: 0,
+            jitter: 0,
+            last_sr: 0x0001_0000,
+            // Held for 0.5 s.
+            delay_since_last_sr: 0x0000_8000,
+        };
+        // Arrives 0.6 s after our SR left: 100 ms round trip.
+        let arrival = 0x0001_0000 + 0x0000_8000 + 6554;
+        let rtt = block.round_trip(arrival).unwrap();
+        assert!((rtt.as_secs_f64() - 0.1).abs() < 0.001, "{rtt:?}");
+        // No SR seen yet, and a negative result, give nothing.
+        assert_eq!(
+            ReportBlock {
+                last_sr: 0,
+                ..block
+            }
+            .round_trip(arrival),
+            None
+        );
+        assert_eq!(block.round_trip(0x0001_0000), None);
+    }
+
+    #[test]
+    fn ntp_middle_32_is_sixteen_dot_sixteen_seconds() {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_500);
+        let mid = ntp_middle_32(t);
+        let secs = (1 + 2_208_988_800u64) & 0xFFFF;
+        assert_eq!(mid >> 16, secs as u32);
+        assert_eq!(mid & 0xFFFF, 0x8000);
     }
 }

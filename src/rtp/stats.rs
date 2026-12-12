@@ -6,6 +6,9 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use super::quality::{RxQuality, RxQualitySnapshot};
 
 /// What became of everything the RTP socket received.
 ///
@@ -37,6 +40,43 @@ pub struct RxDiagnostics {
     pub last_source: Option<SocketAddr>,
 }
 
+/// How the sending side is keeping up: whether this machine runs the media
+/// threads on time and gets every microphone sample.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TxHealth {
+    /// 20 ms send slots whose timer thread woke 10 ms or more after the slot
+    /// was due: the machine could not schedule the thread on time (it is
+    /// busy or throttled), not the network. Counted on the fixed 20 ms grid
+    /// the keepalive sender runs on, muted or not.
+    pub late_sends: u64,
+    /// 20 ms frames of microphone audio the capture device skipped: its
+    /// timestamps jumped ahead of the samples it had delivered, so the
+    /// audio thread did not read the device in time (an overrun).
+    pub mic_gaps: u64,
+}
+
+/// What the far end last reported about our stream in an RTCP report block,
+/// and the round trip worked out from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteReport {
+    /// Loss of our packets since its previous report, in percent.
+    pub fraction_lost_percent: f64,
+    /// Our packets lost over the whole call, as it counts them.
+    pub cumulative_lost: i64,
+    /// Interarrival jitter of our packets, in milliseconds.
+    pub jitter_ms: f64,
+    /// Round-trip time, when the block echoed one of our SRs.
+    pub rtt_ms: Option<f64>,
+    /// How long ago the report arrived.
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StoredReport {
+    report: RemoteReport,
+    at: Instant,
+}
+
 /// Whether the `n`th occurrence of a failure is worth a log line: the first,
 /// the 50th, and every 500th. A peer on the wrong key fails every packet.
 pub(crate) fn log_milestone(n: u64) -> bool {
@@ -66,6 +106,13 @@ pub struct RtpStats {
     pub seq_cycles: u16,
     /// What became of everything received.
     pub rx: RxDiagnostics,
+    /// Loss (with stream restarts not counted as loss), recent loss, jitter
+    /// and the time since the last packet, measured per packet.
+    pub quality: RxQualitySnapshot,
+    /// How the sending side is keeping up.
+    pub tx: TxHealth,
+    /// The far end's last RTCP report on our stream; `None` until one comes.
+    pub remote: Option<RemoteReport>,
 }
 
 /// Thread-safe counters for tracking RTP statistics.
@@ -103,6 +150,10 @@ pub struct RtpCounters {
     rx_silent_frames: Arc<AtomicU64>,
     rx_decode_failures: Arc<AtomicU64>,
     rx_last_source: Arc<Mutex<Option<SocketAddr>>>,
+    rx_quality: Arc<Mutex<RxQuality>>,
+    late_sends: Arc<AtomicU64>,
+    mic_gaps: Arc<AtomicU64>,
+    remote_report: Arc<Mutex<Option<StoredReport>>>,
 }
 
 impl RtpCounters {
@@ -129,7 +180,71 @@ impl RtpCounters {
             rx_silent_frames: Arc::new(AtomicU64::new(0)),
             rx_decode_failures: Arc::new(AtomicU64::new(0)),
             rx_last_source: Arc::new(Mutex::new(None)),
+            rx_quality: Arc::new(Mutex::new(RxQuality::new(Instant::now()))),
+            late_sends: Arc::new(AtomicU64::new(0)),
+            mic_gaps: Arc::new(AtomicU64::new(0)),
+            remote_report: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// A packet that got through SRTP, for the per-packet quality figures:
+    /// see [`RxQuality::on_packet`].
+    pub fn record_quality(
+        &self,
+        ssrc: u32,
+        seq: u16,
+        timestamp: u32,
+        clock_rate: u32,
+        audio: bool,
+    ) {
+        if let Ok(mut q) = self.rx_quality.lock() {
+            q.on_packet(ssrc, seq, timestamp, clock_rate, audio, Instant::now());
+        }
+    }
+
+    /// A 20 ms send slot whose thread woke late.
+    pub fn record_late_send(&self) {
+        self.late_sends.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `frames` 20 ms frames of microphone audio the device skipped.
+    pub fn record_mic_gaps(&self, frames: u64) {
+        self.mic_gaps.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// The far end's latest report on our stream.
+    pub fn record_remote_report(&self, report: RemoteReport) {
+        if let Ok(mut r) = self.remote_report.lock() {
+            *r = Some(StoredReport {
+                report,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// The sending side's counters.
+    pub fn tx_health(&self) -> TxHealth {
+        TxHealth {
+            late_sends: self.late_sends.load(Ordering::Relaxed),
+            mic_gaps: self.mic_gaps.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The per-packet receive quality as of now.
+    pub fn rx_quality(&self) -> RxQualitySnapshot {
+        self.rx_quality
+            .lock()
+            .map(|q| q.snapshot(Instant::now()))
+            .unwrap_or_default()
+    }
+
+    /// The far end's latest report, with its age as of now.
+    pub fn remote_report(&self) -> Option<RemoteReport> {
+        let stored = self.remote_report.lock().ok()?.clone()?;
+        Some(RemoteReport {
+            age_ms: stored.at.elapsed().as_millis() as u64,
+            ..stored.report
+        })
     }
 
     /// What became of everything received so far.
@@ -206,6 +321,9 @@ impl RtpCounters {
             extended_highest_seq: highest,
             seq_cycles: (highest >> 16) as u16,
             rx: self.rx_diagnostics(),
+            quality: self.rx_quality(),
+            tx: self.tx_health(),
+            remote: self.remote_report(),
         }
     }
 
@@ -293,6 +411,14 @@ impl RtpCounters {
         if let Ok(mut last) = self.rx_last_source.lock() {
             *last = None;
         }
+        if let Ok(mut q) = self.rx_quality.lock() {
+            *q = RxQuality::new(Instant::now());
+        }
+        self.late_sends.store(0, Ordering::Relaxed);
+        self.mic_gaps.store(0, Ordering::Relaxed);
+        if let Ok(mut r) = self.remote_report.lock() {
+            *r = None;
+        }
     }
 
     /// Get the extended highest sequence number (cycles << 16 | seq).
@@ -325,6 +451,42 @@ impl std::fmt::Debug for RtpCounters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The per-packet quality, the send side's counters and the far end's
+    /// report all reach the snapshot, and a reset clears them.
+    #[test]
+    fn health_figures_reach_the_snapshot() {
+        let counters = RtpCounters::new("PCMU");
+        for seq in [1u16, 2, 4] {
+            counters.record_quality(5, seq, u32::from(seq) * 160, 8000, true);
+        }
+        counters.record_late_send();
+        counters.record_mic_gaps(3);
+        counters.record_remote_report(RemoteReport {
+            fraction_lost_percent: 1.0,
+            cumulative_lost: 2,
+            jitter_ms: 3.0,
+            rtt_ms: Some(40.0),
+            age_ms: 0,
+        });
+        let s = counters.snapshot();
+        assert_eq!((s.quality.packets_expected, s.quality.packets_lost), (4, 1));
+        assert!(s.quality.ms_since_last_packet.is_some());
+        assert_eq!(
+            s.tx,
+            TxHealth {
+                late_sends: 1,
+                mic_gaps: 3
+            }
+        );
+        assert_eq!(s.remote.as_ref().and_then(|r| r.rtt_ms), Some(40.0));
+
+        counters.reset();
+        let s = counters.snapshot();
+        assert_eq!(s.quality.packets_expected, 0);
+        assert_eq!(s.tx, TxHealth::default());
+        assert!(s.remote.is_none());
+    }
 
     #[test]
     fn test_counters_basic() {

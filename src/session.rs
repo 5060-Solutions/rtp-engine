@@ -20,7 +20,7 @@ use crate::recorder::{CallRecorder, RecorderHandle};
 #[cfg(feature = "device")]
 use crate::resample::{StreamResampler, f32_to_i16, i16_to_f32, resample_linear};
 use crate::rtp::RtpHeader;
-use crate::rtp::{RtpCounters, RtpStats, build_rtcp_rr, build_rtcp_sr};
+use crate::rtp::{RtpCounters, RtpStats, build_rtcp_rr_with_timing, build_rtcp_sr};
 #[cfg(feature = "device")]
 use crate::rtp::{parse_rtp, parse_sequence, parse_timestamp};
 use crate::tone::{ToneConsumer, ToneInjector, ToneSpec};
@@ -1190,14 +1190,27 @@ fn run_audio_tx(
     // Mute stops feeding the canceller. Tracked so the stale partial frame from
     // before the mute is not spliced onto the first frame after it.
     let mut was_muted = false;
+    // Samples the device skipped, from its capture timestamps.
+    let mut continuity = crate::tx_health::CaptureContinuity::default();
+    let cb_gap_counters = counters.clone();
 
     let stream = device
         .build_input_stream(
             config,
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+            move |data: &[f32], info: &cpal::InputCallbackInfo| {
                 if !cb_running.load(Ordering::Relaxed) {
                     return;
                 }
+
+                // One channel, so one sample per frame.
+                let len = std::time::Duration::from_secs_f64(
+                    data.len() as f64 / f64::from(native_rate),
+                );
+                let capture = info
+                    .timestamp()
+                    .capture
+                    .duration_since(cpal::StreamInstant::ZERO);
+                let skipped = continuity.on_callback(capture, len);
 
                 // When muted, skip mic data processing but let keepalive task send silence
                 if cb_muted.load(Ordering::Relaxed) {
@@ -1210,6 +1223,10 @@ fn run_audio_tx(
                 if was_muted {
                     was_muted = false;
                     capture_path.reset();
+                } else if skipped > 0 {
+                    // Gaps while muted are never heard; nor is the first
+                    // callback after a mute, which may be a fresh stream.
+                    cb_gap_counters.record_mic_gaps(skipped);
                 }
 
                 // Cancel echo and suppress noise before anything else sees the
@@ -1369,8 +1386,23 @@ fn run_audio_tx(
         };
 
         rt.block_on(async {
+            // Every send of this loop sits on a fixed 20 ms grid, so the
+            // muted stream runs at real time whatever the encode and send
+            // take, and every wake-up is checked for lateness: this thread
+            // wakes each slot muted or not, so it is the machine's probe for
+            // whether it can run the media threads on time.
+            let mut pacer = crate::tx_health::FramePacer::new(crate::tx_health::FRAME);
+            let on_slot = |late: std::time::Duration| {
+                if late >= crate::tx_health::LATE_SEND {
+                    keepalive_counters.record_late_send();
+                }
+            };
+
             // Send initial NAT punch packets immediately (5 packets over 100ms)
             for _ in 0..5 {
+                // Not counted: these slots run while the call's devices are
+                // still opening, which says nothing about the machine.
+                pacer.wait().await;
                 if !keepalive_running.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1407,15 +1439,13 @@ fn run_audio_tx(
                         .unwrap_or(remote);
                     let _ = keepalive_socket.send_to(&send_packet, dest).await;
                 }
-
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
 
             log::info!("Sent initial NAT punch packets to {}", remote);
 
             // Continue sending keepalive silence packets when muted (every 20ms)
             while keepalive_running.load(Ordering::Relaxed) {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                on_slot(pacer.wait().await);
 
                 if !keepalive_running.load(Ordering::Relaxed) {
                     break;
@@ -1778,6 +1808,17 @@ fn run_audio_rx(
                                 }
                                 counters.record_received(len as u64, s);
                             }
+                            if let Some((header, _)) = parse_rtp(&rtp_data) {
+                                let audio = header.payload_type
+                                    == payload_type.load(Ordering::Relaxed);
+                                counters.record_quality(
+                                    header.ssrc,
+                                    header.sequence,
+                                    header.timestamp,
+                                    rtp_clock,
+                                    audio,
+                                );
+                            }
 
                             // Jitter calculation
                             if let Some(ts) = rtp_ts {
@@ -1944,6 +1985,7 @@ fn rtcp_jitter_ticks(jitter_us: u64, clock_rate: u32) -> u32 {
     (jitter_us * u64::from(clock_rate) / 1_000_000) as u32
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_rtcp(
     socket: Arc<UdpSocket>,
     remote_addr: SocketAddr,
@@ -1955,14 +1997,72 @@ async fn run_rtcp(
     _tx_srtp: Option<SharedSrtp>,
     _rx_srtp: Option<SharedSrtp>,
 ) {
+    const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
     let mut remote_ssrc: u32 = 0;
-    let mut buf = [0u8; 512];
+    // The far end's last SR: the middle of its NTP time and when it came,
+    // echoed in our RR so the far end can work out the round trip.
+    let mut last_remote_sr: Option<(u32, std::time::Instant)> = None;
+    let mut buf = [0u8; 1500];
+    let mut next_report = tokio::time::Instant::now() + REPORT_INTERVAL;
 
     while running.load(Ordering::Relaxed) {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        // Read RTCP the whole time, not only in a moment after each report:
+        // the far end's reports carry its view of our stream and the round
+        // trip, and a 50 ms window every 5 s missed nearly all of them.
+        // The timer and the socket are separate outcomes: a receive error
+        // is not a report being due. On Windows an ICMP port-unreachable
+        // (a far end with no RTCP port) makes the next receive fail with
+        // WSAECONNRESET; read as the timer, each report drew the next at
+        // once, a send loop that also pushed the real schedule away.
+        let received = tokio::select! {
+            () = tokio::time::sleep_until(next_report) => None,
+            recv = socket.recv_from(&mut buf) => Some(recv),
+        };
         if !running.load(Ordering::Relaxed) {
             break;
         }
+
+        if let Some(recv) = received {
+            let Ok((len, _)) = recv else {
+                // Transient or not, wait a moment rather than spin on a
+                // socket that keeps failing.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                continue;
+            };
+            #[cfg(feature = "srtp")]
+            let rtcp_data: Vec<u8> = if let Some(ref srtp_ctx) = _rx_srtp {
+                // A packet that does not authenticate is not read: its bytes
+                // are ciphertext, and an "LSR" from them would be echoed.
+                match srtp_ctx.lock() {
+                    Ok(mut ctx) => match ctx.unprotect_rtcp(&buf[..len]) {
+                        Ok(plain) => plain,
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
+                }
+            } else {
+                buf[..len].to_vec()
+            };
+
+            #[cfg(not(feature = "srtp"))]
+            let rtcp_data: Vec<u8> = buf[..len].to_vec();
+
+            if rtcp_data.len() >= 8 && (rtcp_data[1] == 200 || rtcp_data[1] == 201) {
+                remote_ssrc =
+                    u32::from_be_bytes([rtcp_data[4], rtcp_data[5], rtcp_data[6], rtcp_data[7]]);
+            }
+            let arrival = crate::rtp::ntp_middle_32(std::time::SystemTime::now());
+            let reports = crate::rtp::parse_rtcp_reports(&rtcp_data);
+            if let Some(&(_, ntp_mid)) = reports.sender_reports.last() {
+                last_remote_sr = Some((ntp_mid, std::time::Instant::now()));
+            }
+            if let Some(report) = remote_report_on(ssrc, clock_rate, arrival, &reports) {
+                counters.record_remote_report(report);
+            }
+            continue;
+        }
+
+        next_report += REPORT_INTERVAL;
 
         // Send Sender Report. The RTP timestamp is the stream's own counter
         // — the value the next audio packet will carry — so the receiver can
@@ -2000,13 +2100,17 @@ async fn run_rtcp(
             // thing — no expected packets means no measurable loss.
             #[allow(clippy::cast_possible_truncation)]
             let loss_fraction = (lost * 256).checked_div(expected).unwrap_or(0) as u8;
-            let rr = build_rtcp_rr(
+            let (lsr, dlsr) =
+                last_remote_sr.map_or((0, 0), |(ntp_mid, at)| (ntp_mid, dlsr_units(at.elapsed())));
+            let rr = build_rtcp_rr_with_timing(
                 ssrc,
                 remote_ssrc,
                 loss_fraction,
                 lost as u32,
                 counters.highest_seq.load(Ordering::Relaxed),
                 rtcp_jitter_ticks(counters.jitter_us.load(Ordering::Relaxed), clock_rate),
+                lsr,
+                dlsr,
             );
 
             #[cfg(feature = "srtp")]
@@ -2024,35 +2128,35 @@ async fn run_rtcp(
 
             let _ = socket.send_to(&rr_to_send, remote_addr).await;
         }
-
-        // Receive RTCP
-        if let Ok(Ok((len, _))) = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            socket.recv_from(&mut buf),
-        )
-        .await
-        {
-            #[cfg(feature = "srtp")]
-            let rtcp_data: Vec<u8> = if let Some(ref srtp_ctx) = _rx_srtp {
-                match srtp_ctx.lock() {
-                    Ok(mut ctx) => ctx
-                        .unprotect_rtcp(&buf[..len])
-                        .unwrap_or_else(|_| buf[..len].to_vec()),
-                    Err(_) => buf[..len].to_vec(),
-                }
-            } else {
-                buf[..len].to_vec()
-            };
-
-            #[cfg(not(feature = "srtp"))]
-            let rtcp_data: Vec<u8> = buf[..len].to_vec();
-
-            if rtcp_data.len() >= 8 && (rtcp_data[1] == 200 || rtcp_data[1] == 201) {
-                remote_ssrc =
-                    u32::from_be_bytes([rtcp_data[4], rtcp_data[5], rtcp_data[6], rtcp_data[7]]);
-            }
-        }
     }
+}
+
+/// A delay in an RR's DLSR unit, 1/65536 s.
+fn dlsr_units(delay: std::time::Duration) -> u32 {
+    u32::try_from(delay.as_micros() * 65_536 / 1_000_000).unwrap_or(u32::MAX)
+}
+
+/// The far end's report on our stream (the block about `ssrc`) from one
+/// RTCP datagram that arrived at `arrival` (NTP middle 32 bits), with its
+/// jitter turned from `clock_rate` ticks into milliseconds.
+fn remote_report_on(
+    ssrc: u32,
+    clock_rate: u32,
+    arrival: u32,
+    reports: &crate::rtp::RtcpReports,
+) -> Option<crate::rtp::RemoteReport> {
+    let (_, block) = reports.blocks.iter().rev().find(|(_, b)| b.ssrc == ssrc)?;
+    Some(crate::rtp::RemoteReport {
+        fraction_lost_percent: f64::from(block.fraction_lost) * 100.0 / 256.0,
+        cumulative_lost: i64::from(block.cumulative_lost),
+        jitter_ms: f64::from(block.jitter) * 1000.0 / f64::from(clock_rate.max(1)),
+        rtt_ms: block
+            .round_trip(arrival)
+            .map(|rtt| rtt.as_secs_f64() * 1000.0)
+            // A round trip over ten seconds is a stale or garbled block.
+            .filter(|ms| *ms < 10_000.0),
+        age_ms: 0,
+    })
 }
 
 /// One datagram read from the RTP socket, through SRTP when the session has
@@ -2210,6 +2314,34 @@ mod tests {
         assert_eq!(rtcp_jitter_ticks(1000, 48000), 48);
         assert_eq!(rtcp_jitter_ticks(125, 8000), 1);
         assert_eq!(rtcp_jitter_ticks(0, 48000), 0);
+    }
+
+    /// The far end's block about our SSRC becomes its view of our stream:
+    /// loss in percent, jitter in ms on our clock, and the round trip. A
+    /// block about another source is ignored.
+    #[test]
+    fn the_far_ends_report_on_our_stream_is_read() {
+        let block = |ssrc| crate::rtp::ReportBlock {
+            ssrc,
+            fraction_lost: 64,
+            cumulative_lost: 12,
+            highest_seq: 1000,
+            jitter: 480,
+            last_sr: 0x0001_0000,
+            delay_since_last_sr: 0x0000_8000,
+        };
+        let reports = crate::rtp::RtcpReports {
+            sender_reports: vec![],
+            blocks: vec![(9, block(0xAAAA)), (9, block(0xBBBB))],
+        };
+        let arrival = 0x0001_0000 + 0x0000_8000 + 3277;
+        let got = remote_report_on(0xAAAA, 48_000, arrival, &reports).unwrap();
+        assert!((got.fraction_lost_percent - 25.0).abs() < 1e-9);
+        assert_eq!(got.cumulative_lost, 12);
+        assert!((got.jitter_ms - 10.0).abs() < 1e-9);
+        assert!((got.rtt_ms.unwrap() - 50.0).abs() < 0.1, "{:?}", got.rtt_ms);
+        assert!(remote_report_on(0xCCCC, 48_000, arrival, &reports).is_none());
+        assert_eq!(dlsr_units(std::time::Duration::from_millis(500)), 0x8000);
     }
 
     /// A telephone-event packet is a 12-byte RTP header plus the 4-byte event.
