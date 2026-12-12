@@ -1400,7 +1400,9 @@ fn run_audio_tx(
 
             // Send initial NAT punch packets immediately (5 packets over 100ms)
             for _ in 0..5 {
-                on_slot(pacer.wait().await);
+                // Not counted: these slots run while the call's devices are
+                // still opening, which says nothing about the machine.
+                pacer.wait().await;
                 if !keepalive_running.load(Ordering::Relaxed) {
                     return;
                 }
@@ -2007,22 +2009,36 @@ async fn run_rtcp(
         // Read RTCP the whole time, not only in a moment after each report:
         // the far end's reports carry its view of our stream and the round
         // trip, and a 50 ms window every 5 s missed nearly all of them.
+        // The timer and the socket are separate outcomes: a receive error
+        // is not a report being due. On Windows an ICMP port-unreachable
+        // (a far end with no RTCP port) makes the next receive fail with
+        // WSAECONNRESET; read as the timer, each report drew the next at
+        // once, a send loop that also pushed the real schedule away.
         let received = tokio::select! {
             () = tokio::time::sleep_until(next_report) => None,
-            recv = socket.recv_from(&mut buf) => recv.ok().map(|(len, _)| len),
+            recv = socket.recv_from(&mut buf) => Some(recv),
         };
         if !running.load(Ordering::Relaxed) {
             break;
         }
 
-        if let Some(len) = received {
+        if let Some(recv) = received {
+            let Ok((len, _)) = recv else {
+                // Transient or not, wait a moment rather than spin on a
+                // socket that keeps failing.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                continue;
+            };
             #[cfg(feature = "srtp")]
             let rtcp_data: Vec<u8> = if let Some(ref srtp_ctx) = _rx_srtp {
+                // A packet that does not authenticate is not read: its bytes
+                // are ciphertext, and an "LSR" from them would be echoed.
                 match srtp_ctx.lock() {
-                    Ok(mut ctx) => ctx
-                        .unprotect_rtcp(&buf[..len])
-                        .unwrap_or_else(|_| buf[..len].to_vec()),
-                    Err(_) => buf[..len].to_vec(),
+                    Ok(mut ctx) => match ctx.unprotect_rtcp(&buf[..len]) {
+                        Ok(plain) => plain,
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
                 }
             } else {
                 buf[..len].to_vec()

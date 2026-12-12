@@ -8,7 +8,14 @@ use std::time::Duration;
 
 /// A send slot missed by this much means the machine could not run the send
 /// thread on time: it is busy (or throttled), not the network.
+///
+/// Windows wakes timers on its system tick, 15.6 ms unless a process asks
+/// for finer, so an idle Windows machine routinely wakes up to a tick late:
+/// there the threshold sits past one tick.
+#[cfg(not(windows))]
 pub(crate) const LATE_SEND: Duration = Duration::from_millis(10);
+#[cfg(windows)]
+pub(crate) const LATE_SEND: Duration = Duration::from_millis(25);
 
 /// The packet interval: one frame of audio.
 pub(crate) const FRAME: Duration = Duration::from_millis(20);
@@ -40,16 +47,24 @@ impl FramePacer {
 
     /// Sleep until the next slot is due, then schedule the one after it.
     ///
-    /// Returns how late the wake-up was: only the scheduler's overshoot past
-    /// a slot this call actually slept for. When the loop arrives already at
-    /// or past its slot, it is zero: that lateness was set by the previous
-    /// frame's work, which says nothing about how busy the machine is.
+    /// Returns how late the wake-up was: the scheduler's overshoot past a
+    /// slot this call actually slept for. When the loop arrives past its
+    /// slot by less than a period, it is zero: that lateness was set by the
+    /// previous frame's work. Arriving a whole period or more past it means
+    /// a slot went by with the thread not running at all, which is counted:
+    /// a machine that keeps the thread constantly behind never sleeps, and
+    /// would otherwise never show a late wake-up.
     pub(crate) async fn wait(&mut self) -> Duration {
         let due = self.next;
         let entered = tokio::time::Instant::now();
         tokio::time::sleep_until(due).await;
         let late = if entered >= due {
-            Duration::ZERO
+            let behind = entered.saturating_duration_since(due);
+            if behind >= self.period {
+                behind
+            } else {
+                Duration::ZERO
+            }
         } else {
             tokio::time::Instant::now().saturating_duration_since(due)
         };
@@ -140,14 +155,14 @@ mod tests {
         let mut pacer = FramePacer::new(FRAME);
         assert_eq!(pacer.wait().await, Duration::ZERO);
         // The pacer sleeps for the 20 ms slot, but the thread does not run
-        // until 35 ms: at 19 ms the clock jumps 16 ms.
+        // until 50 ms: at 19 ms the clock jumps 31 ms.
         let stall = tokio::spawn(async {
             tokio::time::sleep(ms(19)).await;
-            tokio::time::advance(ms(16)).await;
+            tokio::time::advance(ms(31)).await;
         });
         let late = pacer.wait().await;
         stall.await.unwrap();
-        assert_eq!(late, ms(15));
+        assert_eq!(late, ms(30));
         assert!(late >= LATE_SEND);
         assert_eq!(pacer.wait().await, Duration::ZERO);
     }
@@ -160,6 +175,16 @@ mod tests {
         assert_eq!(pacer.wait().await, Duration::ZERO);
         tokio::time::sleep(ms(35)).await;
         assert_eq!(pacer.wait().await, Duration::ZERO);
+    }
+
+    /// A thread that misses a whole slot is late, even though it never
+    /// slept past one.
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_slot_is_late() {
+        let mut pacer = FramePacer::new(FRAME);
+        pacer.wait().await;
+        tokio::time::sleep(ms(45)).await;
+        assert_eq!(pacer.wait().await, ms(25));
     }
 
     /// After a long stall the grid moves to now instead of bursting a
