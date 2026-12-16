@@ -40,9 +40,25 @@ for attempt in 1 2 3 4; do
     echo "G.729 archive download or verification failed (attempt $attempt), retrying" >&2
     sleep "$((attempt * 3))"
 done
-unzip -q "$tmp/g729.zip" \
-    'Software/G729_Release3/g729AnnexA/test_vectors/*' \
-    'Software/G729_Release3/g729AnnexB/test_vectors/*' -d "$tmp"
+# Fresh Git for Windows runners do not always include unzip. Extract
+# exactly the two test directories from the verified archive on all hosts.
+python=python3
+if ! command -v python3 >/dev/null || [[ "${OS:-}" == Windows_NT ]]; then
+    python=python
+fi
+"$python" - "$tmp" <<'PYTHON'
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+root = Path(sys.argv[1])
+with ZipFile(root / "g729.zip") as archive:
+    for suffix in ("A", "B"):
+        prefix = f"Software/G729_Release3/g729Annex{suffix}/test_vectors/"
+        for member in archive.infolist():
+            if member.filename.startswith(prefix) and not member.is_dir():
+                archive.extract(member, root)
+PYTHON
 
 mkdir -p "$dest"
 cp "$tmp"/Software/G729_Release3/g729AnnexA/test_vectors/* "$dest/"
