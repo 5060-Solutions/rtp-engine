@@ -85,7 +85,7 @@
     <g font-size="18" font-weight="600">
       <text x="529" y="62" fill="#4bc0f8">Opus <tspan fill="#c7d2e5" font-weight="400"> · 20 ms</tspan></text>
       <text x="1060" y="62" text-anchor="end" fill="#67cdfc">+960 ticks</text>
-      <text x="529" y="168" fill="#69e2d2">H.264 <tspan fill="#c7d2e5" font-weight="400"> · 25 fps</tspan></text>
+      <text x="529" y="168" fill="#69e2d2">H.264 / VP8 <tspan fill="#c7d2e5" font-weight="400"> · 25 fps</tspan></text>
       <text x="1060" y="168" text-anchor="end" fill="#69e2d2">+3,600 ticks</text>
     </g>
     <path d="M529 79v153m134-153v153m134-153v153m134-153v153m134-153v153" stroke="#8e9cc2" stroke-dasharray="2 6" opacity=".42"/>

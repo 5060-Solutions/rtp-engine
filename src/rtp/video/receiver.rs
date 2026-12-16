@@ -1,7 +1,6 @@
-use super::{
-    MAX_FRAME_BYTES, MAX_NALS, MAX_PACKETS, MAX_PAYLOAD, START, VideoError, check_pt, feedback,
-    valid_nal,
-};
+use super::h264::{H264Frame, H264Picture};
+use super::vp8::{Vp8Frame, Vp8Picture};
+use super::{MAX_PACKETS, MAX_PAYLOAD, VideoError, check_pt, feedback};
 use crate::rtp::{RtpHeader, RtpPacket, parse_rtp};
 use std::time::Duration;
 
@@ -9,18 +8,6 @@ const WINDOW: u16 = 32;
 const REORDER: Duration = Duration::from_millis(30);
 const STALE: Duration = Duration::from_millis(250);
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
-
-/// One complete access unit, ready for a decoder. Codec setup (SPS/PPS)
-/// must arrive in-band or be supplied by the negotiated session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct H264Frame {
-    /// Capture time in 90 kHz ticks on this stream's RTP clock.
-    pub timestamp: u32,
-    /// NAL units with four-byte Annex B start codes.
-    pub annex_b: Vec<u8>,
-    /// The picture contains an instantaneous decoder refresh (IDR) slice.
-    pub is_idr: bool,
-}
 
 /// Counters for one source, reset when a new receiver is created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,7 +18,7 @@ pub struct VideoStats {
     pub lost_packets: u64,
     /// Late or duplicate packets discarded.
     pub late_packets: u64,
-    /// Malformed RTP or unsupported H.264 packetization.
+    /// Malformed RTP or unsupported video packetization.
     pub invalid_packets: u64,
     /// Datagrams with a different SSRC or payload type.
     pub other_stream: u64,
@@ -41,88 +28,25 @@ pub struct VideoStats {
     pub plis: u64,
 }
 
-#[derive(Default)]
-struct Picture {
-    timestamp: u32,
-    started: Duration,
-    bytes: Vec<u8>,
-    fragment: Option<(u8, usize)>,
-    packets: usize,
-    nals: usize,
-    idr: bool,
-    slice: bool,
+// Payload-specific work remains in the codec modules. RTP ordering, memory
+// and time limits, stream selection, statistics and PLI policy are shared.
+pub(super) trait Assembly: Default {
+    type Frame;
+    fn append_payload(&mut self, payload: &[u8]) -> Option<()>;
+    fn finish(self, timestamp: u32) -> Option<(Self::Frame, bool)>;
+
+    // Some formats have an explicit start-of-picture bit, allowing an
+    // intact refresh immediately after a gap to be accepted.
+    fn starts_picture(_payload: &[u8]) -> bool {
+        false
+    }
 }
 
-impl Picture {
-    fn append(&mut self, data: &[u8]) -> Option<()> {
-        if data.len() > MAX_FRAME_BYTES - self.bytes.len() {
-            return None;
-        }
-        self.bytes.extend_from_slice(data);
-        Some(())
-    }
-    fn start(&mut self, header: u8) -> Option<()> {
-        if self.fragment.is_some() || !valid_nal(header) || self.nals >= MAX_NALS {
-            return None;
-        }
-        self.nals += 1;
-        self.idr |= header & 31 == 5;
-        self.slice |= (1..=5).contains(&(header & 31));
-        self.append(&START)?;
-        self.append(&[header])
-    }
-    fn whole(&mut self, nal: &[u8]) -> Option<()> {
-        if nal.len() < 2 {
-            return None;
-        }
-        self.start(nal[0])?;
-        self.append(&nal[1..])
-    }
-    fn push(&mut self, payload: &[u8]) -> Option<()> {
-        self.packets += 1;
-        let first = *payload.first()?;
-        if self.packets > MAX_PACKETS || first & 0x80 != 0 {
-            return None;
-        }
-        match first & 31 {
-            1..=23 => self.whole(payload),
-            24 if payload.len() > 1 => {
-                // STAP-A carries a 16-bit length before each complete NAL.
-                let mut rest = &payload[1..];
-                while !rest.is_empty() {
-                    let n = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
-                    self.whole(rest.get(2..2 + n)?)?;
-                    rest = &rest[2 + n..];
-                }
-                Some(())
-            }
-            28 if payload.len() >= 2 => {
-                // FU-A may carry an empty fragment (RFC 6184 section 5.8).
-                let start = payload[1] & 128 != 0;
-                let end = payload[1] & 64 != 0;
-                let header = (first & 0xe0) | (payload[1] & 31);
-                if start && end {
-                    return None;
-                }
-                if start {
-                    self.start(header)?;
-                    self.fragment = Some((header, self.bytes.len()));
-                } else if self.fragment.map(|f| f.0) != Some(header) {
-                    return None;
-                }
-                self.append(&payload[2..])?;
-                if end {
-                    // Empty fragments are legal, but a complete NAL cannot
-                    // consist of just its header.
-                    if self.bytes.len() == self.fragment.take()?.1 {
-                        return None;
-                    }
-                }
-                Some(())
-            }
-            _ => None,
-        }
-    }
+struct Picture<A> {
+    timestamp: u32,
+    started: Duration,
+    packets: usize,
+    assembly: A,
 }
 
 struct Pending {
@@ -133,26 +57,20 @@ struct Pending {
     arrived: Duration,
 }
 
-/// Non-blocking receiver for one negotiated H.264 stream. Single NAL, STAP-A
-/// and FU-A packets are supported. In-order packets are processed immediately.
-/// Gaps wait at most 32 packets or 30 ms given regular [`Self::poll`] calls.
-/// No task, socket, device or decoder is started by this type.
-pub struct H264Receiver {
+struct Receiver<A> {
     pt: u8,
     ssrc: u32,
     next: Option<u16>,
     pending: Vec<Pending>,
-    current: Option<Picture>,
+    current: Option<Picture<A>>,
     discarded: Option<u32>,
-    waiting_for_idr: bool,
+    waiting_for_keyframe: bool,
     last_pli: Option<Duration>,
     stats: VideoStats,
 }
 
-impl H264Receiver {
-    /// Start at a stream boundary, waiting for an IDR. Construct a fresh
-    /// receiver after an SSRC switch or a sender sequence reset.
-    pub fn new(payload_type: u8, ssrc: u32) -> Result<Self, VideoError> {
+impl<A: Assembly> Receiver<A> {
+    fn new(payload_type: u8, ssrc: u32) -> Result<Self, VideoError> {
         check_pt(payload_type)?;
         Ok(Self {
             pt: payload_type,
@@ -161,15 +79,13 @@ impl H264Receiver {
             pending: Vec::new(),
             current: None,
             discarded: None,
-            waiting_for_idr: true,
+            waiting_for_keyframe: true,
             last_pli: None,
             stats: VideoStats::default(),
         })
     }
 
-    /// Receive a decrypted RTP datagram. Supply elapsed time from the same
-    /// monotonic origin to all methods. One arrival may release several pictures.
-    pub fn push_rtp(&mut self, data: &[u8], now: Duration) -> Vec<H264Frame> {
+    fn push_rtp(&mut self, data: &[u8], now: Duration) -> Vec<A::Frame> {
         if data.len() <= 65_507
             && let Some((header, payload)) = parse_rtp(data)
         {
@@ -179,12 +95,7 @@ impl H264Receiver {
         Vec::new()
     }
 
-    /// Receive a parsed RTP packet, including padding when its header says so.
-    pub fn push(&mut self, packet: &RtpPacket, now: Duration) -> Vec<H264Frame> {
-        self.receive(&packet.header, &packet.payload, now)
-    }
-
-    fn receive(&mut self, h: &RtpHeader, mut payload: &[u8], now: Duration) -> Vec<H264Frame> {
+    fn receive(&mut self, h: &RtpHeader, mut payload: &[u8], now: Duration) -> Vec<A::Frame> {
         if h.ssrc != self.ssrc || h.payload_type != self.pt {
             self.stats.other_stream += 1;
             return Vec::new();
@@ -224,14 +135,14 @@ impl H264Receiver {
     }
 
     /// Drive gap and partial-frame timeouts while traffic is quiet.
-    pub fn poll(&mut self, now: Duration) -> Vec<H264Frame> {
+    fn poll(&mut self, now: Duration) -> Vec<A::Frame> {
         let mut frames = Vec::new();
         self.expire(now);
         self.drain(now, &mut frames);
         frames
     }
 
-    fn drain(&mut self, now: Duration, frames: &mut Vec<H264Frame>) {
+    fn drain(&mut self, now: Duration, frames: &mut Vec<A::Frame>) {
         while let Some(next) = self.next {
             let Some((i, packet)) = self
                 .pending
@@ -250,13 +161,13 @@ impl H264Receiver {
                     break;
                 }
                 self.stats.lost_packets += u64::from(gap);
-                // A missing fragment taints its picture. With no active
-                // picture the missing packet could be the next one's start.
-                let damaged = self
-                    .current
-                    .as_ref()
-                    .map_or(packet.timestamp, |p| p.timestamp);
-                self.drop_picture(damaged);
+                if let Some(current) = &self.current {
+                    self.drop_picture(current.timestamp);
+                } else if A::starts_picture(&packet.payload) {
+                    self.waiting_for_keyframe = true;
+                } else {
+                    self.drop_picture(packet.timestamp);
+                }
             }
             let packet = self.pending.swap_remove(i);
             self.next = Some(packet.sequence.wrapping_add(1));
@@ -284,7 +195,7 @@ impl H264Receiver {
         }
         self.discarded = Some(timestamp);
         self.current = None;
-        self.waiting_for_idr = true;
+        self.waiting_for_keyframe = true;
     }
 
     fn consume(
@@ -293,7 +204,7 @@ impl H264Receiver {
         marker: bool,
         payload: &[u8],
         now: Duration,
-        frames: &mut Vec<H264Frame>,
+        frames: &mut Vec<A::Frame>,
     ) {
         if self.discarded == Some(timestamp) {
             return;
@@ -307,9 +218,11 @@ impl H264Receiver {
         let picture = self.current.get_or_insert_with(|| Picture {
             timestamp,
             started: now,
-            ..Picture::default()
+            packets: 0,
+            assembly: A::default(),
         });
-        if picture.push(payload).is_none() || (marker && picture.fragment.is_some()) {
+        picture.packets += 1;
+        if picture.packets > MAX_PACKETS || picture.assembly.append_payload(payload).is_none() {
             self.stats.invalid_packets += 1;
             self.drop_picture(timestamp);
             return;
@@ -317,37 +230,26 @@ impl H264Receiver {
         if !marker {
             return;
         }
-        let Some(picture) = self.current.take() else {
+        let Some((frame, keyframe)) = self
+            .current
+            .take()
+            .and_then(|p| p.assembly.finish(timestamp))
+        else {
+            self.stats.invalid_packets += 1;
+            self.drop_picture(timestamp);
             return;
         };
-        if !picture.slice || (self.waiting_for_idr && !picture.idr) {
+        if self.waiting_for_keyframe && !keyframe {
             self.drop_picture(timestamp);
             return;
         }
-        self.waiting_for_idr = false;
+        self.waiting_for_keyframe = false;
         self.stats.frames += 1;
-        frames.push(H264Frame {
-            timestamp,
-            annex_b: picture.bytes,
-            is_idr: picture.idr,
-        });
+        frames.push(frame);
     }
 
-    /// Whether the decoder needs a refresh before dependent frames are safe.
-    pub fn needs_keyframe(&self) -> bool {
-        self.waiting_for_idr
-    }
-
-    /// Signal an external decoder failure. Skip dependent frames until an IDR.
-    pub fn request_keyframe(&mut self) {
-        self.waiting_for_idr = true;
-    }
-
-    /// Return a rate-limited RTCP Picture Loss Indication (RFC 4585).
-    /// Call only if PLI feedback was negotiated. Add to a scheduled compound
-    /// RTCP packet unless reduced-size RTCP is in use. Apply SRTCP afterwards.
-    pub fn take_pli(&mut self, reporter_ssrc: u32, now: Duration) -> Option<[u8; 12]> {
-        if !self.waiting_for_idr
+    fn take_pli(&mut self, reporter_ssrc: u32, now: Duration) -> Option<[u8; 12]> {
+        if !self.waiting_for_keyframe
             || self
                 .last_pli
                 .is_some_and(|t| now.saturating_sub(t) < PLI_INTERVAL)
@@ -358,9 +260,77 @@ impl H264Receiver {
         self.stats.plis += 1;
         Some(feedback::pli(reporter_ssrc, self.ssrc))
     }
-
-    /// Snapshot cumulative transport counters.
-    pub fn stats(&self) -> VideoStats {
-        self.stats
-    }
 }
+
+// The public types expose the same operations with different output frames.
+// Keep codec internals out of the public API and off the heap.
+macro_rules! receiver {
+    ($name:ident, $assembly:ty, $frame:ty, $summary:literal) => {
+        #[doc=$summary]
+        ///
+        /// In-order packets are processed immediately. Gaps wait at most
+        /// 32 packets or 30 ms given regular [`Self::poll`] calls. This
+        /// type starts no task, socket, device or decoder.
+        pub struct $name(Receiver<$assembly>);
+
+        impl $name {
+            /// Wait for a keyframe at startup. Construct a fresh receiver
+            /// after an SSRC switch or a sender sequence reset.
+            pub fn new(payload_type: u8, ssrc: u32) -> Result<Self, VideoError> {
+                Receiver::new(payload_type, ssrc).map(Self)
+            }
+
+            /// Accept a decrypted RTP datagram. Use elapsed time from the
+            /// same monotonic origin for all methods. A single arrival may
+            /// release several pictures from the reorder buffer.
+            pub fn push_rtp(&mut self, data: &[u8], now: Duration) -> Vec<$frame> {
+                self.0.push_rtp(data, now)
+            }
+
+            /// Accept a parsed RTP packet, including any padding.
+            pub fn push(&mut self, packet: &RtpPacket, now: Duration) -> Vec<$frame> {
+                self.0.receive(&packet.header, &packet.payload, now)
+            }
+
+            /// Drive gap and partial-frame timeouts while traffic is quiet.
+            pub fn poll(&mut self, now: Duration) -> Vec<$frame> {
+                self.0.poll(now)
+            }
+
+            /// Whether the decoder needs a refresh before dependent frames are safe.
+            pub fn needs_keyframe(&self) -> bool {
+                self.0.waiting_for_keyframe
+            }
+
+            /// Signal a decoder failure. Skip dependent frames until a keyframe.
+            pub fn request_keyframe(&mut self) {
+                self.0.waiting_for_keyframe = true;
+            }
+
+            /// Return a rate-limited RTCP Picture Loss Indication (RFC 4585).
+            /// Use only if negotiated. Include the PLI in compound RTCP unless
+            /// reduced-size RTCP is enabled. Apply SRTCP afterwards.
+            pub fn take_pli(&mut self, reporter_ssrc: u32, now: Duration) -> Option<[u8; 12]> {
+                self.0.take_pli(reporter_ssrc, now)
+            }
+
+            /// Snapshot cumulative transport counters.
+            pub fn stats(&self) -> VideoStats {
+                self.0.stats
+            }
+        }
+    };
+}
+
+receiver!(
+    H264Receiver,
+    H264Picture,
+    H264Frame,
+    "Receive one H.264 stream in non-interleaved mode (single NAL, STAP-A and FU-A)."
+);
+receiver!(
+    Vp8Receiver,
+    Vp8Picture,
+    Vp8Frame,
+    "Receive one VP8 stream and strip its RFC 7741 payload descriptors."
+);

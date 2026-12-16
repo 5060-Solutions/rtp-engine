@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 284" width="1120" height="284" role="img" aria-labelledby="title desc">
   <title id="title">Loss and recovery in the first two seconds of the loopback test</title>
-  <desc id="desc">A dropped fragment at frame 10 interrupts H.264 for fourteen pictures. Video resumes at the next keyframe, frame 24. All Opus packets continue on a separate clock.</desc>
+  <desc id="desc">A dropped fragment at frame 10 interrupts H.264 or VP8 for fourteen pictures. Video resumes at the next keyframe, frame 24. All Opus packets continue on a separate clock.</desc>
   <defs>
     <pattern id="audio" x="202" width="8.64" height="26" patternUnits="userSpaceOnUse">
       <rect width="6.25" height="26" fill="#0EA5E9"/>
@@ -18,7 +18,7 @@
     <text x="1066" y="50" fill="#b9c5df" text-anchor="end">UDP loopback  /  24 fps</text>
     <path d="M202 77v155m216-155v155m216-155v155m216-155v155m216-155v155" stroke="#3d4862" stroke-dasharray="3 4"/>
     <text x="42" y="112" font-weight="600">Opus</text>
-    <text x="42" y="193" font-weight="600">H.264</text>
+    <text x="42" y="193" font-weight="600">H.264 / VP8</text>
     <text x="42" y="135" font-size="15" fill="#bcc6dc">20 ms packets</text>
     <text x="42" y="216" font-size="15" fill="#bcc6dc">Decoded frames</text>
     <rect x="202" y="94" width="864" height="26" fill="url(#audio)"/>
@@ -29,7 +29,7 @@
     <path d="M634 149v60" stroke="#a7fff0" stroke-width="2"/>
     <text x="370" y="155" text-anchor="end" font-weight="600" fill="#ffbf80">Loss at #10</text>
     <text x="509" y="155" text-anchor="middle" fill="#edcca2" font-size="16">14 skipped</text>
-    <text x="647" y="155" font-weight="600" fill="#8df2e1">IDR at #24</text>
+    <text x="647" y="155" font-weight="600" fill="#8df2e1">Keyframe #24</text>
     <g fill="#c1cce8" text-anchor="middle" font-size="16">
       <text x="202" y="252">0 s</text><text x="418" y="252">0.5 s</text>
       <text x="634" y="252">1 s</text><text x="850" y="252">1.5 s</text><text x="1066" y="252">2 s</text>

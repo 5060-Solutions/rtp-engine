@@ -1,10 +1,10 @@
-//! Independent H.264 and Opus sender, real UDP sockets and decoded frame
+//! Independent H.264, VP8 and Opus sender, real UDP sockets and decoded frame
 //! comparisons. Run with the command in the README. All inputs are synthetic.
 #![cfg(feature = "video")]
 
 use rtp_engine::rtp::{
     RtpPacket,
-    video::{H264Packetizer, H264Receiver, contains_pli},
+    video::{H264Packetizer, H264Receiver, Vp8Packetizer, Vp8Receiver, contains_pli},
 };
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -33,7 +33,22 @@ fn output(dir: &Path, program: &str, args: &[&str]) -> Vec<u8> {
     result.stdout
 }
 
-fn media(dir: &Path) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    H264,
+    Vp8,
+}
+
+impl Format {
+    fn source(self) -> &'static str {
+        match self {
+            Self::H264 => "local.mp4",
+            Self::Vp8 => "local.ivf",
+        }
+    }
+}
+
+fn media(dir: &Path, format: Format) {
     let mut video = vec![
         "-loglevel",
         "error",
@@ -46,7 +61,20 @@ fn media(dir: &Path) {
         "-pix_fmt",
         "yuv420p",
     ];
-    if std::env::var_os("RTP_TEST_VIDEOTOOLBOX").is_some() {
+    if format == Format::Vp8 {
+        video.extend([
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "5",
+            "-auto-alt-ref",
+            "0",
+            "-lag-in-frames",
+            "0",
+        ]);
+    } else if std::env::var_os("RTP_TEST_VIDEOTOOLBOX").is_some() {
         video.extend([
             "-c:v",
             "h264_videotoolbox",
@@ -76,7 +104,7 @@ fn media(dir: &Path) {
         "0",
         "-threads",
         "1",
-        "local.mp4",
+        format.source(),
     ]);
     output(dir, "ffmpeg", &video);
     output(
@@ -191,7 +219,7 @@ fn receive_audio(mut rx: Receiver, sizes: String, bytes: Vec<u8>) -> io::Result<
     Ok(())
 }
 
-fn receive_video(mut rx: Receiver, dir: &Path) -> io::Result<Vec<usize>> {
+fn receive_h264(mut rx: Receiver, dir: &Path) -> io::Result<Vec<usize>> {
     let mut normal = BufWriter::new(File::create(dir.join("received.h264"))?);
     let mut recovered = BufWriter::new(File::create(dir.join("recovered.h264"))?);
     let mut reference = H264Receiver::new(VIDEO_PT, VIDEO_SSRC).unwrap();
@@ -279,9 +307,19 @@ fn receive_video(mut rx: Receiver, dir: &Path) -> io::Result<Vec<usize>> {
 #[test]
 #[ignore = "requires ffmpeg and ffprobe with libx264 and libopus"]
 fn h264_and_opus_loopback() -> io::Result<()> {
+    loopback(Format::H264)
+}
+
+#[test]
+#[ignore = "requires ffmpeg and ffprobe with libvpx and libopus"]
+fn vp8_and_opus_loopback() -> io::Result<()> {
+    loopback(Format::Vp8)
+}
+
+fn loopback(format: Format) -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    media(dir);
+    media(dir, format);
     let sizes = String::from_utf8(output(
         dir,
         "ffprobe",
@@ -318,6 +356,10 @@ fn h264_and_opus_loopback() -> io::Result<()> {
     );
     let video = Receiver::new(VIDEO_PT, VIDEO_SSRC)?;
     let audio = Receiver::new(111, 5061)?;
+    let filters = match format {
+        Format::H264 => vec!["-bsf:v", "h264_mp4toannexb"],
+        Format::Vp8 => vec![],
+    };
     let mut child = Command::new("ffmpeg")
         .current_dir(dir)
         .args([
@@ -326,7 +368,7 @@ fn h264_and_opus_loopback() -> io::Result<()> {
             "-nostdin",
             "-re",
             "-i",
-            "local.mp4",
+            format.source(),
             "-re",
             "-i",
             "local.opus",
@@ -336,8 +378,9 @@ fn h264_and_opus_loopback() -> io::Result<()> {
             "0:v:0",
             "-c:v",
             "copy",
-            "-bsf:v",
-            "h264_mp4toannexb",
+        ])
+        .args(filters)
+        .args([
             "-f",
             "rtp",
             "-rtpflags",
@@ -368,18 +411,121 @@ fn h264_and_opus_loopback() -> io::Result<()> {
         .stdout(Stdio::null())
         .spawn()?;
     let a = thread::spawn(move || receive_audio(audio, sizes, bytes));
-    let kept = receive_video(video, dir);
+    let (kept, normal, recovered) = match format {
+        Format::H264 => (receive_h264(video, dir), "received.h264", "recovered.h264"),
+        Format::Vp8 => (receive_vp8(video, dir), "received.ivf", "recovered.ivf"),
+    };
     let status = child.wait()?;
     a.join().expect("audio receiver failed")?;
     assert!(status.success());
-    let source = hashes(dir, "local.mp4");
+    let source = hashes(dir, format.source());
     assert_eq!(source.len(), FRAMES as usize);
-    assert_eq!(hashes(dir, "received.h264"), source);
+    assert_eq!(hashes(dir, normal), source);
     let expected: Vec<_> = kept?.into_iter().map(|i| source[i].clone()).collect();
-    assert_eq!(hashes(dir, "recovered.h264"), expected);
+    assert_eq!(hashes(dir, recovered), expected);
     println!(
         "All {FRAMES} original and {} recovered decoded frame hashes matched.",
         expected.len()
     );
     Ok(())
+}
+
+// IVF is a file wrapper. Only the compressed frame bytes travel in RTP.
+// A fresh wrapper lets FFmpeg independently decode the reconstructed frames.
+fn write_ivf(dir: &Path, name: &str, source: &[u8], frames: &[(usize, Vec<u8>)]) -> io::Result<()> {
+    let mut header = source[..32].to_vec();
+    header[24..28].copy_from_slice(&(frames.len() as u32).to_le_bytes());
+    let mut writer = BufWriter::new(File::create(dir.join(name))?);
+    writer.write_all(&header)?;
+    for (index, data) in frames {
+        writer.write_all(&(data.len() as u32).to_le_bytes())?;
+        writer.write_all(&(*index as u64).to_le_bytes())?;
+        writer.write_all(data)?;
+    }
+    writer.flush()
+}
+
+fn receive_vp8(mut rx: Receiver, dir: &Path) -> io::Result<Vec<usize>> {
+    let source = std::fs::read(dir.join("local.ivf"))?;
+    assert_eq!(&source[8..12], b"VP80");
+    let mut reference = Vp8Receiver::new(VIDEO_PT, VIDEO_SSRC).unwrap();
+    let mut loss = Vp8Receiver::new(VIDEO_PT, VIDEO_SSRC).unwrap();
+    let mut sender = Vp8Packetizer::new(103, 98, 65_530, 600).unwrap();
+    let mut reordered = Vp8Receiver::new(103, 98).unwrap();
+    let mut normal = Vec::new();
+    let mut recovered = Vec::new();
+    let mut lost = None;
+    let mut resumed = None;
+    let mut offset = 32usize;
+    let mut packets = 0;
+    let clock = Instant::now();
+    for frame in 0..FRAMES {
+        let mut received = Vec::new();
+        let mut repaired = Vec::new();
+        loop {
+            let p = rx.next(frame * 3750)?;
+            packets += 1;
+            let now = clock.elapsed();
+            received.extend(reference.push(&p, now));
+            if frame >= 10 && lost.is_none() && !p.header.marker {
+                lost = Some(frame);
+            } else {
+                repaired.extend(loss.push(&p, now));
+            }
+            if p.header.marker {
+                break;
+            }
+        }
+        assert_eq!(
+            received.len(),
+            1,
+            "VP8 frame {frame}, {:?}",
+            reference.stats()
+        );
+        let complete = &received[0];
+        let len = u32::from_le_bytes(source[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 12;
+        assert_eq!(complete.data, source[offset..offset + len]);
+        offset += len;
+        let mut outgoing = sender
+            .packetize(complete.timestamp, &complete.data)
+            .unwrap();
+        for pair in outgoing[1..].chunks_mut(2) {
+            pair.reverse();
+        }
+        let mut replayed = Vec::new();
+        for packet in outgoing {
+            replayed.extend(reordered.push_rtp(&packet.to_bytes(), clock.elapsed()));
+        }
+        assert_eq!(replayed.len(), 1);
+        let sent = replayed.pop().unwrap();
+        assert_eq!(sent.timestamp, complete.timestamp);
+        assert_eq!(sent.data, complete.data);
+        normal.push((frame as usize, sent.data));
+        repaired.extend(loss.poll(clock.elapsed()));
+        if let Some(pli) = loss.take_pli(33, clock.elapsed()) {
+            assert!(contains_pli(&pli, VIDEO_SSRC));
+        }
+        for f in repaired {
+            let index = f.timestamp.wrapping_sub(rx.base.unwrap()) / 3750;
+            if lost.is_some_and(|n| index >= n) && resumed.is_none() {
+                assert!(f.is_keyframe);
+                resumed = Some(index);
+            }
+            recovered.push((index as usize, f.data));
+        }
+    }
+    assert_eq!(offset, source.len());
+    assert_eq!(loss.stats().lost_packets, 1);
+    assert!(loss.stats().plis > 0);
+    assert_eq!(reordered.stats().lost_packets, 0);
+    let (d, r) = (lost.unwrap(), resumed.unwrap());
+    assert!(d < r && r - d <= 24);
+    assert_eq!(recovered.len(), (FRAMES - (r - d)) as usize);
+    println!(
+        "{FRAMES} VP8 pictures over {packets} packets. Dropped a fragment at {d} and resumed on keyframe {r}."
+    );
+    write_ivf(dir, "received.ivf", &source, &normal)?;
+    write_ivf(dir, "recovered.ivf", &source, &recovered)?;
+    Ok(recovered.into_iter().map(|(index, _)| index).collect())
 }

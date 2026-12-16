@@ -9,9 +9,10 @@
 - The codec set has grown. Review exhaustive matches on `CodecType` and specify which codecs your application negotiates.
 - The `opus` feature now builds libopus through `opusic-c`. Install CMake and a native C build toolchain. Existing default features remain enabled.
 
-### H.264 transport
+### H.264 and VP8 transport
 
-- The opt-in `video` feature adds packetization and bounded reassembly in non-interleaved mode. It accepts single NAL, FU-A and STAP-A and returns Annex B pictures. Applications provide the encoder, decoder, sockets and camera.
+- The opt-in `video` feature adds packetization and bounded reassembly for H.264 in non-interleaved mode. It accepts single NAL, FU-A and STAP-A and returns Annex B pictures. Applications provide the encoder, decoder, sockets and camera.
+- VP8 supports raw encoded pictures, partition signaling, fragmented RTP and both lengths of PictureID. The sender uses 15-bit IDs and the receiver also accepts streams without them.
 - Added gap handling, refresh requests through RTCP PLI, a 90 kHz capture clock and sender-report timing for synchronizing tracks.
 - Added device-free audio and video demos and a reproducible FFmpeg loopback test with intentional video loss and concurrent Opus.
 
@@ -23,6 +24,10 @@
 - Encrypted sessions now drop media, DTMF and RTCP packets if protection fails or the key context becomes unavailable.
 - Fixed key material appearing in debug output and retained SRTP replay protection across source changes.
 - Restored builds without default features, including standalone codecs, headless streaming and video without CPAL or SRTP.
+
+### Size comparison
+
+The [size benchmark](benchmarks/size) verifies identical RTP output from PJMEDIA, rtp-engine and GStreamer. It also measures the standalone secure audio and video transport examples.
 
 ### Releases
 
