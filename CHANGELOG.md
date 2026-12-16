@@ -9,16 +9,24 @@
 - The codec set has grown. Review exhaustive matches on `CodecType` and specify which codecs your application negotiates.
 - The `opus` feature now builds libopus through `opusic-c`. Install CMake and a native C build toolchain. Existing default features remain enabled.
 
+### H.264 transport
+
+- The opt-in `video` feature adds packetization and bounded reassembly in non-interleaved mode. It accepts single NAL, FU-A and STAP-A and returns Annex B pictures. Applications provide the encoder, decoder, sockets and camera.
+- Added gap handling, refresh requests through RTCP PLI, a 90 kHz capture clock and sender-report timing for synchronizing tracks.
+- Added device-free audio and video demos and a reproducible FFmpeg loopback test with intentional video loss and concurrent Opus.
+
 ### Media and diagnostics
 
 - Added G.722 and G.729 Annex A with Annex B voice activity detection, discontinuous transmission and comfort noise.
 - Added the optional headless `stream` API, sessions on already-bound sockets, audio taps, tones and per-session voice processing controls.
 - Added receive quality, send timing, remote RTCP reports and SRTP authentication counters. Recording now places the two legs on one media timeline.
+- Encrypted sessions now drop media, DTMF and RTCP packets if protection fails or the key context becomes unavailable.
 - Fixed key material appearing in debug output and retained SRTP replay protection across source changes.
+- Restored builds without default features, including standalone codecs, headless streaming and video without CPAL or SRTP.
 
 ### Releases
 
-Stable GitHub releases publish the matching package to crates.io through [Trusted Publishing](RELEASING.md).
+Development and release builds follow current stable Rust. CI checks Rust 1.89 separately. Stable GitHub releases publish the matching package to crates.io through [Trusted Publishing](RELEASING.md).
 
 ## 0.1.0
 
