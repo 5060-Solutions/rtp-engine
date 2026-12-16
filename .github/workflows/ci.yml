@@ -17,6 +17,9 @@ permissions:
 jobs:
   test:
     name: Test
+    # The explicit override keeps beta jobs on beta in stable checkouts.
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -78,13 +81,13 @@ jobs:
       # rounds when the WASAPI fault first appeared.
       - name: Run tests
         if: runner.os != 'Windows'
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
         env:
           G729_TEST_VECTORS: ${{ github.workspace }}/.g729-vectors
           G729_REQUIRE_VECTORS: "1"
       - name: Run tests (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --all-features -- --test-threads=1
+        run: cargo test --locked --all-features -- --test-threads=1
         env:
           G729_TEST_VECTORS: ${{ github.workspace }}/.g729-vectors
           G729_REQUIRE_VECTORS: "1"
@@ -107,6 +110,39 @@ jobs:
             Select-String -Pattern "FAULTING_SOURCE|SYMBOL_NAME|FAILURE_BUCKET_ID|EXCEPTION_CODE|rtp_engine.*!|cpal::|windows::" |
             Select-Object -First 40
           exit 0
+
+  portable:
+    name: Headless audio and video
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check independent feature sets
+        run: |
+          cargo check --locked --no-default-features
+          cargo check --locked --no-default-features --features g711
+          cargo test --locked --no-default-features --features video
+          cargo test --locked --no-default-features --features stream --test stream
+      - name: Run the README examples
+        run: |
+          cargo run --locked --no-default-features --features stream --example headless
+          cargo run --locked --no-default-features --features video --example h264
+      - name: Run H.264 and Opus over loopback
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          cargo test --locked --no-default-features --features video --test ffmpeg_interop -- --ignored --nocapture
+
+  msrv:
+    name: Minimum Rust 1.89
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev meson ninja-build
+      - run: cargo +1.89.0 check --locked --all-features
 
   clippy:
     name: Clippy

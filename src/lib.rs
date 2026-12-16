@@ -1,54 +1,34 @@
 //! # rtp-engine
 //!
-//! A pure Rust RTP media engine for VoIP applications.
+//! Real-time audio and H.264 transport over RTP and RTCP. Applications
+//! supply signaling, negotiated media parameters, routing and key exchange.
 //!
-//! This crate provides the building blocks for real-time audio communication:
+//! - Use [`MediaSession`] with the `device` feature for microphone and
+//!   speaker audio. Reserve a port pair with [`RtpSockets`] before signaling.
+//! - Enable `stream` for a headless `stream::MediaStream` on a Tokio task or
+//!   `stream::StreamCore` with your own clock and packet I/O.
+//! - Enable `video` for H.264 packetization and reassembly in `rtp::video`.
+//!   The caller supplies the camera, encoder, decoder and display.
+//! - Work with [`codec`], [`rtp`], [`jitter`] and [`resample`] independently
+//!   in any build. For encrypted media, enable `srtp` and supply directional keys.
 //!
-//! - **Codecs**: G.711 (μ-law/A-law), G.722, G.729 Annex A and Opus encoding/decoding
-//! - **RTP/RTCP**: Packet construction, parsing, and statistics
-//! - **SRTP**: Secure RTP with AES-CM-128-HMAC-SHA1-80
-//! - **Audio devices**: Cross-platform capture and playback via cpal
-//! - **Resampling**: Sample rate conversion between codecs and devices
+//! ## One packet, two clocks
 //!
-//! ## Quick Start
+//! G.722 audio uses a 16 kHz PCM rate and an 8 kHz RTP clock. Derive
+//! each quantity from the codec to keep the stream on time.
 //!
-//! ```rust,no_run
-//! use rtp_engine::{MediaSession, CodecType};
-//! use std::net::SocketAddr;
+//! ```
+//! use rtp_engine::CodecType;
 //!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let remote: SocketAddr = "192.168.1.100:5004".parse()?;
-//!     
-//!     // Start a media session with G.711 μ-law
-//!     let session = MediaSession::start(10000, remote, CodecType::Pcmu).await?;
-//!     
-//!     // The session captures from mic and plays to speaker automatically
-//!     // Send DTMF
-//!     session.send_dtmf("1");
-//!     
-//!     // Mute/unmute
-//!     session.set_mute(true);
-//!     
-//!     // Get statistics
-//!     let stats = session.stats();
-//!     println!("Packets sent: {}", stats.packets_sent);
-//!     
-//!     // Stop when done
-//!     session.stop();
-//!     Ok(())
-//! }
+//! let codec = CodecType::G722;
+//! assert_eq!(codec.pcm_samples_per_packet(), 320);
+//! assert_eq!(codec.rtp_ticks_per_packet(), 160);
 //! ```
 //!
-//! ## Feature Flags
-//!
-//! - `g711` (default): G.711 μ-law and A-law codecs
-//! - `opus`: Opus codec support (requires libopus)
-//! - `srtp`: SRTP/SRTCP encryption
-//! - `device`: Audio device capture/playback via cpal
-//! - `audio-proc`: Echo cancellation and noise suppression (WebRTC APM)
-//! - `stream`: A headless per-call media stream ([`stream::MediaStream`]):
-//!   PCM frames in and out, no audio device, no threads
+//! The defaults include CPAL devices, SRTP support and libopus, built from
+//! source with CMake. Desktop echo cancellation is opt-in via `audio-proc`.
+//! For feature combinations, native dependencies and runnable local examples,
+//! see the [project guide](https://github.com/5060-Solutions/rtp-engine#quick-start).
 
 #![warn(missing_docs)]
 #![warn(rustdoc::missing_crate_level_docs)]
@@ -102,3 +82,8 @@ pub use tone::ToneSpec;
 
 #[cfg(feature = "srtp")]
 pub use srtp::SrtpContext;
+
+// Exercise the README snippets without duplicating the guide in rustdoc.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_examples {}

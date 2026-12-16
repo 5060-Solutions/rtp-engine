@@ -1,65 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
-  <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" style="stop-color:#1a1a2e"/>
-      <stop offset="100%" style="stop-color:#16213e"/>
-    </linearGradient>
-    <linearGradient id="waveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" style="stop-color:#e94560"/>
-      <stop offset="50%" style="stop-color:#f39422"/>
-      <stop offset="100%" style="stop-color:#e94560"/>
-    </linearGradient>
-    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" style="stop-color:#0f3460"/>
-      <stop offset="100%" style="stop-color:#533483"/>
-    </linearGradient>
-    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
-      <feGaussianBlur stdDeviation="3" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
-  </defs>
-  
-  <!-- Background circle -->
-  <circle cx="100" cy="100" r="95" fill="url(#bgGrad)" stroke="#e94560" stroke-width="2"/>
-  
-  <!-- Inner ring -->
-  <circle cx="100" cy="100" r="75" fill="none" stroke="url(#accentGrad)" stroke-width="3" opacity="0.6"/>
-  
-  <!-- Audio waveform / RTP packets visualization -->
-  <g filter="url(#glow)">
-    <!-- Central packet stream -->
-    <rect x="45" y="95" width="12" height="10" rx="2" fill="url(#waveGrad)" opacity="0.9"/>
-    <rect x="62" y="88" width="12" height="24" rx="2" fill="url(#waveGrad)"/>
-    <rect x="79" y="80" width="12" height="40" rx="2" fill="url(#waveGrad)"/>
-    <rect x="96" y="72" width="12" height="56" rx="2" fill="url(#waveGrad)"/>
-    <rect x="113" y="80" width="12" height="40" rx="2" fill="url(#waveGrad)"/>
-    <rect x="130" y="88" width="12" height="24" rx="2" fill="url(#waveGrad)"/>
-    <rect x="147" y="95" width="12" height="10" rx="2" fill="url(#waveGrad)" opacity="0.9"/>
-  </g>
-  
-  <!-- Network arrows -->
-  <g stroke="#e94560" stroke-width="2" fill="none" opacity="0.7">
-    <path d="M30 100 L45 100" marker-end="url(#arrowhead)"/>
-    <path d="M159 100 L174 100"/>
-  </g>
-  
-  <!-- Arrow markers -->
-  <defs>
-    <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-      <polygon points="0 0, 10 3.5, 0 7" fill="#e94560"/>
-    </marker>
-  </defs>
-  
-  <!-- Encryption lock icon -->
-  <g transform="translate(88, 140)">
-    <rect x="0" y="8" width="24" height="18" rx="3" fill="#533483" stroke="#e94560" stroke-width="1.5"/>
-    <path d="M5 8 V5 C5 1 19 1 19 5 V8" fill="none" stroke="#e94560" stroke-width="2"/>
-    <circle cx="12" cy="17" r="3" fill="#e94560"/>
-  </g>
-  
-  <!-- RTP text -->
-  <text x="100" y="55" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="18" font-weight="700" fill="#fff" letter-spacing="4">RTP</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title desc">
+  <title id="title">5060 RTP Engine</title>
+  <desc id="desc">A blue waveform and two forward chevrons above the 5060 Solutions port mark.</desc>
+  <rect width="256" height="256" rx="56" fill="#0B0B0F"/>
+    <g transform="translate(1 5) scale(.94)"><g stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="15"><path stroke="#0EA5E9" d="M39 106V82m24-24v72m24 15V43m24 28v46m24-35v24"/><path stroke="#F4F5F2" d="m163 59 36 35-36 35m35-70 36 35-36 35"/></g></g>
+    <path fill="#0EA5E9" transform="translate(32 162) scale(0.727273) translate(-18.4 73)" d="M30 1.1Q24.8 1.1 22.6 -1.1Q20.4 -3.3 20.4 -6.5V-9.5Q20.4 -12.7 22.6 -14.9Q24.8 -17.1 30 -17.1Q35.2 -17.1 37.4 -14.9Q39.6 -12.7 39.6 -9.5V-6.5Q39.6 -3.3 37.4 -1.1Q35.2 1.1 30 1.1ZM30 -34.4Q24.8 -34.4 22.6 -36.6Q20.4 -38.8 20.4 -42V-45Q20.4 -48.2 22.6 -50.4Q24.8 -52.6 30 -52.6Q35.2 -52.6 37.4 -50.4Q39.6 -48.2 39.6 -45V-42Q39.6 -38.8 37.4 -36.6Q35.2 -34.4 30 -34.4Z M107.8 -58.4H75.8L74.1 -35H74.9Q76.1 -37.2 77.5 -39.05Q78.9 -40.9 80.75 -42.2Q82.6 -43.5 84.95 -44.2Q87.3 -44.9 90.4 -44.9Q94.8 -44.9 98.7 -43.4Q102.6 -41.9 105.5 -39.1Q108.4 -36.3 110.05 -32.2Q111.7 -28.1 111.7 -22.9Q111.7 -17.7 109.95 -13.3Q108.2 -8.9 104.85 -5.65Q101.5 -2.4 96.65 -0.6Q91.8 1.2 85.5 1.2Q80.6 1.2 76.75 0.15Q72.9 -0.9 70 -2.7Q67.1 -4.5 64.9 -6.85Q62.7 -9.2 61.1 -11.7L70.6 -19.2Q71.8 -17.2 73.25 -15.45Q74.7 -13.7 76.5 -12.4Q78.3 -11.1 80.55 -10.35Q82.8 -9.6 85.7 -9.6Q91.7 -9.6 94.85 -12.85Q98 -16.1 98 -21.8V-22.6Q98 -28.1 94.8 -31.2Q91.6 -34.3 85.8 -34.3Q81.4 -34.3 78.65 -32.65Q75.9 -31 74.2 -29.1L63.5 -30.6L66.1 -69.8H107.8Z M142 1.2Q135.2 1.2 130.2 -1.25Q125.2 -3.7 121.95 -8.3Q118.7 -12.9 117.15 -19.6Q115.6 -26.3 115.6 -34.9Q115.6 -43.4 117.15 -50.15Q118.7 -56.9 121.95 -61.5Q125.2 -66.1 130.2 -68.55Q135.2 -71 142 -71Q155.6 -71 162 -61.5Q168.4 -52 168.4 -34.9Q168.4 -17.8 162 -8.3Q155.6 1.2 142 1.2ZM142 -9.3Q149.2 -9.3 152.15 -14.45Q155.1 -19.6 155.1 -28.7V-41.1Q155.1 -50.2 152.15 -55.35Q149.2 -60.5 142 -60.5Q134.8 -60.5 131.85 -55.35Q128.9 -50.2 128.9 -41.1V-28.7Q128.9 -19.6 131.85 -14.45Q134.8 -9.3 142 -9.3ZM142 -29Q138.5 -29 137.15 -30.4Q135.8 -31.8 135.8 -33.8V-36Q135.8 -38 137.15 -39.4Q138.5 -40.8 142 -40.8Q145.5 -40.8 146.85 -39.4Q148.2 -38 148.2 -36V-33.8Q148.2 -31.8 146.85 -30.4Q145.5 -29 142 -29Z M198.3 1.2Q192.2 1.2 187.45 -0.75Q182.7 -2.7 179.4 -6.25Q176.1 -9.8 174.35 -14.85Q172.6 -19.9 172.6 -26.2Q172.6 -33.7 174.9 -40.35Q177.2 -47 180.85 -52.55Q184.5 -58.1 189 -62.5Q193.5 -66.9 198 -69.8H215.8Q209.5 -65.4 204.55 -61.35Q199.6 -57.3 195.95 -53.1Q192.3 -48.9 189.85 -44.35Q187.4 -39.8 186.2 -34.4L187 -34.2Q188 -36.2 189.4 -38.05Q190.8 -39.9 192.75 -41.35Q194.7 -42.8 197.25 -43.65Q199.8 -44.5 203.2 -44.5Q207.6 -44.5 211.4 -43Q215.2 -41.5 217.95 -38.65Q220.7 -35.8 222.3 -31.8Q223.9 -27.8 223.9 -22.8Q223.9 -17.5 222.1 -13.1Q220.3 -8.7 216.95 -5.5Q213.6 -2.3 208.85 -0.55Q204.1 1.2 198.3 1.2ZM198.2 -9.1Q204.2 -9.1 207.3 -12.25Q210.4 -15.4 210.4 -21.2V-22.4Q210.4 -28.2 207.25 -31.3Q204.1 -34.4 198.2 -34.4Q192.5 -34.4 189.3 -31.3Q186.1 -28.2 186.1 -22.4V-21.2Q186.1 -15.4 189.2 -12.25Q192.3 -9.1 198.2 -9.1Z M254 1.2Q247.2 1.2 242.2 -1.25Q237.2 -3.7 233.95 -8.3Q230.7 -12.9 229.15 -19.6Q227.6 -26.3 227.6 -34.9Q227.6 -43.4 229.15 -50.15Q230.7 -56.9 233.95 -61.5Q237.2 -66.1 242.2 -68.55Q247.2 -71 254 -71Q267.6 -71 274 -61.5Q280.4 -52 280.4 -34.9Q280.4 -17.8 274 -8.3Q267.6 1.2 254 1.2ZM254 -9.3Q261.2 -9.3 264.15 -14.45Q267.1 -19.6 267.1 -28.7V-41.1Q267.1 -50.2 264.15 -55.35Q261.2 -60.5 254 -60.5Q246.8 -60.5 243.85 -55.35Q240.9 -50.2 240.9 -41.1V-28.7Q240.9 -19.6 243.85 -14.45Q246.8 -9.3 254 -9.3ZM254 -29Q250.5 -29 249.15 -30.4Q247.8 -31.8 247.8 -33.8V-36Q247.8 -38 249.15 -39.4Q250.5 -40.8 254 -40.8Q257.5 -40.8 258.85 -39.4Q260.2 -38 260.2 -36V-33.8Q260.2 -31.8 258.85 -30.4Q257.5 -29 254 -29Z"/>
 </svg>

@@ -21,6 +21,8 @@ mod header;
 mod quality;
 mod rtcp;
 mod stats;
+#[cfg(feature = "video")]
+pub mod video;
 
 pub use header::{RtpHeader, RtpPacket};
 pub use quality::{RxQuality, RxQualitySnapshot};
@@ -28,6 +30,7 @@ pub use rtcp::{
     ReportBlock, RtcpPacket, RtcpReports, build_rtcp_bye, build_rtcp_rr, build_rtcp_rr_with_timing,
     build_rtcp_sr, ntp_middle_32, parse_rtcp_reports,
 };
+#[cfg(feature = "device")]
 pub(crate) use stats::log_milestone;
 pub use stats::{RemoteReport, RtpCounters, RtpStats, RxDiagnostics, TxHealth};
 

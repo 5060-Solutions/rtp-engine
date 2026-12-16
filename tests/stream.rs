@@ -568,28 +568,15 @@ mod fuzz {
     use super::*;
     use proptest::prelude::*;
 
-    /// The codecs the fuzzers drive: every decoder sees arbitrary payloads.
-    fn codecs() -> Vec<CodecType> {
-        let mut codecs = vec![
-            CodecType::Pcmu,
-            CodecType::Pcma,
-            CodecType::G722,
-            CodecType::G729,
-        ];
-        #[cfg(feature = "opus")]
-        codecs.push(CodecType::Opus);
-        codecs
-    }
-
     fn core(srtp: bool, codec: usize) -> StreamCore {
         let keys = srtp.then(|| srtp_pairs().1);
-        let codecs = codecs();
+        let codecs = CodecType::all();
         let codec = codecs[codec % codecs.len()];
         StreamCore::new(StreamConfig::new(codec, PEER), keys).unwrap()
     }
 
     fn core_payload_type(codec: usize) -> u8 {
-        let codecs = codecs();
+        let codecs = CodecType::all();
         codecs[codec % codecs.len()].payload_type()
     }
 

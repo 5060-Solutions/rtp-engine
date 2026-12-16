@@ -19,15 +19,9 @@ if ! command -v rustup >/dev/null 2>&1; then
     . "$HOME/.cargo/env"
 fi
 
-RUST_VERSION=$(rustc --version 2>/dev/null || echo "none")
-echo "  Rust: $RUST_VERSION"
-
-# Ensure minimum version (1.85 required for edition 2024)
-rustup update stable --no-self-update 2>/dev/null || rustup update stable
-
-# Install components needed for CI checks
-echo "  Installing rustfmt and clippy..."
-rustup component add rustfmt clippy
+rustup update stable --no-self-update
+rustup component add --toolchain stable rustfmt clippy
+rustc +stable --version
 
 # 2. Install system dependencies
 echo ""
@@ -37,23 +31,23 @@ case "$OS" in
         if command -v apt-get >/dev/null 2>&1; then
             echo "  Detected Debian/Ubuntu"
             sudo apt-get update -qq
-            sudo apt-get install -y libasound2-dev libopus-dev pkg-config
+            sudo apt-get install -y build-essential cmake libasound2-dev pkg-config meson ninja-build
         elif command -v dnf >/dev/null 2>&1; then
             echo "  Detected Fedora/RHEL"
-            sudo dnf install -y alsa-lib-devel opus-devel pkg-config
+            sudo dnf install -y gcc-c++ cmake alsa-lib-devel pkgconf-pkg-config meson ninja-build
         elif command -v pacman >/dev/null 2>&1; then
             echo "  Detected Arch Linux"
-            sudo pacman -S --noconfirm alsa-lib opus pkg-config
+            sudo pacman -S --noconfirm base-devel cmake alsa-lib pkgconf meson ninja
         else
-            echo "  WARNING: Unknown Linux distro. Please install ALSA and Opus dev libraries manually."
+            echo "  WARNING: Unknown Linux distro. Please install ALSA headers, a C/C++ toolchain, CMake, pkg-config, Meson and Ninja manually."
         fi
         ;;
     Darwin)
         if command -v brew >/dev/null 2>&1; then
-            echo "  Installing opus via Homebrew..."
-            brew install opus pkg-config 2>/dev/null || brew upgrade opus pkg-config 2>/dev/null || true
+            echo "  Installing build tools via Homebrew..."
+            brew install cmake pkgconf meson ninja
         else
-            echo "  WARNING: Homebrew not found. Please install opus manually."
+            echo "  WARNING: Homebrew not found. Install CMake, pkg-config, Meson and Ninja manually."
         fi
         ;;
     *)
@@ -66,27 +60,27 @@ echo ""
 echo "[3/5] Configuring git hooks..."
 git config core.hooksPath .githooks
 echo "  Git hooks path set to .githooks/"
-echo "  Pre-commit hook will run: cargo fmt --check, cargo clippy"
+echo "  Pre-commit hook will run: formatting, clippy and rustdoc"
 
 # 4. Build the project
 echo ""
 echo "[4/5] Building project..."
-cargo build --all-features
+cargo +stable build --locked --all-features
 
 # 5. Run checks
 echo ""
 echo "[5/5] Running checks..."
 echo "  Checking formatting..."
-cargo fmt --all -- --check
+cargo +stable fmt --all -- --check
 
 echo "  Running clippy..."
-cargo clippy --all-features --all-targets
+cargo +stable clippy --locked --all-features --all-targets
 
 echo "  Running tests..."
-cargo test --all-features
+cargo +stable test --locked --all-features
 
 echo ""
 echo "=== Setup complete ==="
 echo ""
 echo "You're ready to develop! The pre-commit hook will automatically"
-echo "run 'cargo fmt --check' and 'cargo clippy' before each commit."
+echo "check formatting, clippy and rustdoc before each commit."

@@ -23,15 +23,36 @@ use crate::rtp::RtpHeader;
 use crate::rtp::{RtpCounters, RtpStats, build_rtcp_rr_with_timing, build_rtcp_sr};
 #[cfg(feature = "device")]
 use crate::rtp::{parse_rtp, parse_sequence, parse_timestamp};
-use crate::tone::{ToneConsumer, ToneInjector, ToneSpec};
+#[cfg(feature = "device")]
+use crate::tone::ToneConsumer;
+use crate::tone::{ToneInjector, ToneSpec};
 
 #[cfg(feature = "srtp")]
 use crate::srtp::SrtpContext;
+// Shared internal constructors take None on plain RTP builds. An
+// uninhabited type keeps a crypto context impossible in those builds.
+#[cfg(not(feature = "srtp"))]
+type SrtpContext = std::convert::Infallible;
 
 #[cfg(feature = "device")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 type SharedSrtp = Arc<std::sync::Mutex<SrtpContext>>;
+
+/// Keep the plain path explicit. Once a context was supplied, failure to
+/// lock or protect must discard the packet, including DTMF and RTCP.
+#[cfg(feature = "srtp")]
+fn protect_for_send(
+    context: Option<&SharedSrtp>,
+    packet: Vec<u8>,
+    protect: fn(&mut SrtpContext, &[u8]) -> Result<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let Some(context) = context else {
+        return Some(packet);
+    };
+    let mut context = context.lock().ok()?;
+    protect(&mut context, &packet).ok()
+}
 
 /// A complete RTP media session with bidirectional audio.
 ///
@@ -382,8 +403,8 @@ impl MediaSession {
         let tone = Arc::new(ToneInjector::new());
         // One position for what is sent, shared by the microphone callback and
         // the keepalive loop, which take turns; one for what is played here.
-        let outgoing_tone = tone.consumer();
-        let local_tone = tone.consumer();
+        #[cfg(feature = "device")]
+        let (outgoing_tone, local_tone) = (tone.consumer(), tone.consumer());
         let ssrc: u32 = rand::random();
         let counters = RtpCounters::new(codec_type.name());
         let learned_remote: Arc<std::sync::Mutex<Option<SocketAddr>>> =
@@ -766,18 +787,17 @@ impl MediaSession {
             // Protect with SRTP when the call is encrypted; send plain otherwise.
             let send = |packet: Vec<u8>| {
                 #[cfg(feature = "srtp")]
-                let packet = match srtp {
-                    Some(ref ctx) => match ctx.lock() {
-                        Ok(mut ctx) => ctx.protect_rtp(&packet).unwrap_or(packet),
-                        Err(_) => packet,
-                    },
-                    None => packet,
-                };
+                let packet = protect_for_send(srtp.as_ref(), packet, SrtpContext::protect_rtp);
                 let socket = socket.clone();
                 let counters = counters.clone();
                 async move {
-                    let _ = socket.send_to(&packet, dest).await;
-                    counters.record_sent(packet.len() as u64);
+                    #[cfg(feature = "srtp")]
+                    let Some(packet) = packet else {
+                        return;
+                    };
+                    if socket.send_to(&packet, dest).await.is_ok() {
+                        counters.record_sent(packet.len() as u64);
+                    }
                 }
             };
 
@@ -1203,9 +1223,8 @@ fn run_audio_tx(
                 }
 
                 // One channel, so one sample per frame.
-                let len = std::time::Duration::from_secs_f64(
-                    data.len() as f64 / f64::from(native_rate),
-                );
+                let len =
+                    std::time::Duration::from_secs_f64(data.len() as f64 / f64::from(native_rate));
                 let capture = info
                     .timestamp()
                     .capture
@@ -1277,9 +1296,10 @@ fn run_audio_tx(
 
                         // Record TX audio if recording is active
                         if let Ok(handle) = cb_recorder.lock()
-                            && let Some(ref rec) = *handle {
-                                rec.add_samples(&pcm);
-                            }
+                            && let Some(ref rec) = *handle
+                        {
+                            rec.add_samples(&pcm);
+                        }
 
                         let pt = cb_pt.load(Ordering::Relaxed);
                         let packets = match cb_encoder.lock() {
@@ -1290,54 +1310,38 @@ fn run_audio_tx(
                             Err(_) => continue,
                         };
                         for (current_seq, packet) in packets {
+                            #[cfg(feature = "srtp")]
+                            let Some(send_packet) = protect_for_send(
+                                cb_srtp.as_ref(),
+                                packet,
+                                SrtpContext::protect_rtp,
+                            ) else {
+                                continue;
+                            };
 
-                        #[cfg(feature = "srtp")]
-                        let send_packet = if let Some(ref srtp_ctx) = cb_srtp {
-                            match srtp_ctx.lock() {
-                                Ok(mut ctx) => match ctx.protect_rtp(&packet) {
-                                    Ok(encrypted) => {
-                                        // Log first SRTP protect
-                                        static PROTECT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                                        if !PROTECT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                                            log::info!("SRTP TX: first packet protected (plain len={}, encrypted len={})", packet.len(), encrypted.len());
-                                        }
-                                        encrypted
-                                    }
-                                    Err(e) => {
-                                        log::error!("SRTP protect failed: {}", e);
-                                        continue;
-                                    }
-                                },
-                                Err(_) => packet,
+                            #[cfg(not(feature = "srtp"))]
+                            let send_packet = packet;
+
+                            cb_counters.record_sent(send_packet.len() as u64);
+
+                            // Log first audio packet and then periodically (every 50 packets = ~1 second)
+                            let count = cb_mic_count.fetch_add(1, Ordering::Relaxed);
+                            if !cb_first_logged.swap(true, Ordering::Relaxed) {
+                                log::info!("Audio TX: first mic packet captured, rms={:.4}", rms);
+                            } else if count.is_multiple_of(50) {
+                                log::debug!(
+                                    "Audio TX: sent {} mic packets, seq={}, rms={:.4}",
+                                    count + 1,
+                                    current_seq,
+                                    rms
+                                );
                             }
-                        } else {
-                            log::debug!("TX: No SRTP context, sending plain RTP");
-                            packet
-                        };
 
-                        #[cfg(not(feature = "srtp"))]
-                        let send_packet = packet;
-
-                        cb_counters.record_sent(send_packet.len() as u64);
-
-                        // Log first audio packet and then periodically (every 50 packets = ~1 second)
-                        let count = cb_mic_count.fetch_add(1, Ordering::Relaxed);
-                        if !cb_first_logged.swap(true, Ordering::Relaxed) {
-                            log::info!("Audio TX: first mic packet captured, rms={:.4}", rms);
-                        } else if count.is_multiple_of(50) {
-                            log::debug!(
-                                "Audio TX: sent {} mic packets, seq={}, rms={:.4}",
-                                count + 1,
-                                current_seq,
-                                rms
-                            );
-                        }
-
-                        let dest = cb_learned.lock().ok().and_then(|g| *g).unwrap_or(remote);
-                        let socket = cb_socket.clone();
-                        cb_rt.spawn(async move {
-                            let _ = socket.send_to(&send_packet, dest).await;
-                        });
+                            let dest = cb_learned.lock().ok().and_then(|g| *g).unwrap_or(remote);
+                            let socket = cb_socket.clone();
+                            cb_rt.spawn(async move {
+                                let _ = socket.send_to(&send_packet, dest).await;
+                            });
                         }
                     }
                 }
@@ -1418,13 +1422,10 @@ fn run_audio_tx(
                 };
                 for (_, packet) in packets {
                     #[cfg(feature = "srtp")]
-                    let send_packet = if let Some(ref srtp_ctx) = keepalive_srtp {
-                        match srtp_ctx.lock() {
-                            Ok(mut ctx) => ctx.protect_rtp(&packet).unwrap_or(packet),
-                            Err(_) => packet,
-                        }
-                    } else {
-                        packet
+                    let Some(send_packet) =
+                        protect_for_send(keepalive_srtp.as_ref(), packet, SrtpContext::protect_rtp)
+                    else {
+                        continue;
                     };
 
                     #[cfg(not(feature = "srtp"))]
@@ -1470,13 +1471,10 @@ fn run_audio_tx(
                 };
                 for (_, packet) in packets {
                     #[cfg(feature = "srtp")]
-                    let send_packet = if let Some(ref srtp_ctx) = keepalive_srtp {
-                        match srtp_ctx.lock() {
-                            Ok(mut ctx) => ctx.protect_rtp(&packet).unwrap_or(packet),
-                            Err(_) => packet,
-                        }
-                    } else {
-                        packet
+                    let Some(send_packet) =
+                        protect_for_send(keepalive_srtp.as_ref(), packet, SrtpContext::protect_rtp)
+                    else {
+                        continue;
                     };
 
                     #[cfg(not(feature = "srtp"))]
@@ -2076,13 +2074,9 @@ async fn run_rtcp(
         );
 
         #[cfg(feature = "srtp")]
-        let sr_to_send = if let Some(ref srtp_ctx) = _tx_srtp {
-            match srtp_ctx.lock() {
-                Ok(mut ctx) => ctx.protect_rtcp(&sr).unwrap_or(sr),
-                Err(_) => sr,
-            }
-        } else {
-            sr
+        let Some(sr_to_send) = protect_for_send(_tx_srtp.as_ref(), sr, SrtpContext::protect_rtcp)
+        else {
+            continue;
         };
 
         #[cfg(not(feature = "srtp"))]
@@ -2114,13 +2108,10 @@ async fn run_rtcp(
             );
 
             #[cfg(feature = "srtp")]
-            let rr_to_send = if let Some(ref srtp_ctx) = _tx_srtp {
-                match srtp_ctx.lock() {
-                    Ok(mut ctx) => ctx.protect_rtcp(&rr).unwrap_or(rr),
-                    Err(_) => rr,
-                }
-            } else {
-                rr
+            let Some(rr_to_send) =
+                protect_for_send(_tx_srtp.as_ref(), rr, SrtpContext::protect_rtcp)
+            else {
+                continue;
             };
 
             #[cfg(not(feature = "srtp"))]
@@ -2164,7 +2155,7 @@ fn remote_report_on(
 /// counted, and every drop by its reason, in `counters`; the first drop of
 /// each kind, and then only now and again, is logged at warn. Keys are never
 /// logged.
-#[cfg(any(feature = "device", test))]
+#[cfg(feature = "device")]
 fn rx_datagram(
     datagram: &[u8],
     from: SocketAddr,
@@ -2175,7 +2166,8 @@ fn rx_datagram(
     #[cfg(feature = "srtp")]
     if let Some(ctx) = srtp {
         let Ok(mut ctx) = ctx.lock() else {
-            return Some(datagram.to_vec());
+            counters.record_srtp_auth_failure();
+            return None;
         };
         return match ctx.unprotect_rtp(datagram) {
             Ok(plain) => {
@@ -2217,7 +2209,7 @@ fn rx_datagram(
 
 /// Whether a packet with payload type `pt` is the session's audio
 /// (`expected`). Anything else is counted, by type, in `counters`.
-#[cfg(any(feature = "device", test))]
+#[cfg(feature = "device")]
 fn is_audio_payload(pt: u8, expected: u8, counters: &RtpCounters) -> bool {
     if pt == expected {
         return true;
@@ -2259,6 +2251,52 @@ mod tests {
     #[cfg(not(feature = "device"))]
     use crate::codec::{create_decoder, create_encoder};
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[cfg(feature = "srtp")]
+    #[test]
+    fn protection_failure_drops_rtp_and_rtcp_without_a_plaintext_fallback() {
+        let (outbound, key) = SrtpContext::generate().unwrap();
+        let mut peer = SrtpContext::from_base64(&key).unwrap();
+        let ctx = Arc::new(std::sync::Mutex::new(outbound));
+        let audio = crate::rtp::RtpPacket::simple(101, 17, 160, 7, vec![1, 10, 0, 160]).to_bytes();
+        let report = build_rtcp_sr(7, 1, 4, 160);
+
+        // A session explicitly constructed without crypto is still plain.
+        assert_eq!(
+            protect_for_send(None, audio.clone(), SrtpContext::protect_rtp),
+            Some(audio.clone())
+        );
+        assert_eq!(
+            protect_for_send(None, report.clone(), SrtpContext::protect_rtcp),
+            Some(report.clone())
+        );
+        let sent = protect_for_send(Some(&ctx), audio.clone(), SrtpContext::protect_rtp).unwrap();
+        assert_ne!(sent, audio);
+        assert_eq!(peer.unprotect_rtp(&sent).unwrap(), audio);
+        let sent = protect_for_send(Some(&ctx), report.clone(), SrtpContext::protect_rtcp).unwrap();
+        assert_ne!(sent, report);
+        assert_eq!(peer.unprotect_rtcp(&sent).unwrap(), report);
+
+        assert!(protect_for_send(Some(&ctx), vec![0; 11], SrtpContext::protect_rtp).is_none());
+        assert!(protect_for_send(Some(&ctx), vec![0; 7], SrtpContext::protect_rtcp).is_none());
+
+        let damaged = ctx.clone();
+        let failed = std::thread::spawn(move || {
+            let _guard = damaged.lock().unwrap();
+            panic!("simulate an interrupted context update");
+        });
+        assert!(failed.join().is_err());
+        assert!(protect_for_send(Some(&ctx), audio.clone(), SrtpContext::protect_rtp).is_none());
+        assert!(protect_for_send(Some(&ctx), report, SrtpContext::protect_rtcp).is_none());
+
+        #[cfg(feature = "device")]
+        {
+            let counters = RtpCounters::new("pcmu");
+            let source = "127.0.0.1:5004".parse().unwrap();
+            assert_eq!(rx_datagram(&audio, source, Some(&ctx), &counters), None);
+            assert_eq!(counters.rx_diagnostics().srtp_auth_failures, 1);
+        }
+    }
 
     #[test]
     fn test_codec_type_properties() {

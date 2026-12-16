@@ -1,16 +1,19 @@
 [package]
 name = "rtp-engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["5060 Solutions <josh@5060solutions.com>"]
-description = "A pure Rust RTP media engine with codecs, SRTP, and audio device abstraction"
+description = "RTP and RTCP in Rust for voice and video. Audio codecs, SRTP, headless streams, device sessions and H.264 packetization."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/5060-Solutions/rtp-engine"
 documentation = "https://docs.rs/rtp-engine"
 readme = "README.md"
 keywords = ["rtp", "rtcp", "voip", "audio", "srtp"]
-categories = ["multimedia::audio", "network-programming"]
+categories = ["multimedia::audio", "multimedia::video", "network-programming"]
+
+[package.metadata.docs.rs]
+features = ["stream", "video"]
 
 [lints.rust]
 # Deny all warnings - fail build on any warning
@@ -84,7 +87,7 @@ used_underscore_binding = "allow"
 default = ["g711", "opus", "srtp", "device"]
 g711 = []
 opus = ["dep:opusic-c"]
-srtp = ["dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:subtle"]
+srtp = ["dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:subtle", "dep:base64"]
 device = ["dep:cpal"]
 # Acoustic echo cancellation and noise suppression for desktop capture.
 #
@@ -97,6 +100,8 @@ audio-proc = ["dep:webrtc-audio-processing"]
 # out over a caller-supplied socket, on the caller's task, with no audio
 # device and no threads. For servers carrying many calls.
 stream = ["srtp"]
+# H.264 payloads and RTCP feedback. No camera or native codec dependency.
+video = []
 
 [dependencies]
 # Core
@@ -131,7 +136,7 @@ ctr = { version = "0.10", optional = true }
 hmac = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }
 subtle = { version = "2.6", optional = true }
-base64 = "0.23"
+base64 = { version = "0.23", optional = true }
 
 # Async runtime for device threads
 tokio = { version = "1", features = ["net", "time", "rt", "rt-multi-thread", "sync", "macros"] }
@@ -140,6 +145,7 @@ tokio = { version = "1", features = ["net", "time", "rt", "rt-multi-thread", "sy
 tokio = { version = "1", features = ["full", "macros", "test-util"] }
 env_logger = "0.11"
 proptest = "1"
+tempfile = "3"
 
 # Upstream 2.1.0 does not build for windows-msvc and mis-detects the
 # architecture when cross-compiling for Apple targets. This only affects this
@@ -147,9 +153,15 @@ proptest = "1"
 # consumer that wants `audio-proc` on Windows needs the same stanza in its own
 # workspace root. See https://github.com/tonarino/webrtc-audio-processing/pull/102
 #
-# Pinned to a revision rather than a branch: this crate does not commit its
-# Cargo.lock, so tracking a branch means CI can silently resolve a different
-# dependency on every run, and a cache hit can keep an old one long after the
-# branch moved.
+# Pin the patch as well as the lockfile so deliberate dependency updates
+# keep building the reviewed native code.
 [patch.crates-io]
 webrtc-audio-processing-sys = { git = "https://github.com/5060-Solutions/webrtc-audio-processing.git", rev = "79d84c8" }
+
+[[example]]
+name = "headless"
+required-features = ["stream"]
+
+[[example]]
+name = "h264"
+required-features = ["video"]
