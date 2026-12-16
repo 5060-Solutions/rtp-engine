@@ -169,7 +169,7 @@ fn start_audio(sockets: RtpSockets, peer: SocketAddr) -> rtp_engine::Result<Medi
 
 Allocate the pair with `RtpSockets::allocate().await?` inside a Tokio runtime and advertise `sockets.port()`. Keep the returned session for the call. It supports mute, DTMF, tones, audio levels, PCM taps and stereo WAV recording. Obtain consent before tapping or recording audio. Call `session.stop()` on hang-up.
 
-Since **0.2.4**, microphone packets, keepalives and telephone events share one ordered sender. When capture starts, real audio takes over from startup silence. Muting still sends periodic keepalives.
+Since **0.2.4**, microphone packets, keepalives and telephone events share one ordered sender. When capture starts, real audio takes over from startup silence. Muting still sends periodic keepalives. On Linux the engine requests a 10 ms input period on supported devices to reduce bursts. A rejected period falls back to the device default.
 
 For custom signal processing, attach one `audio_proc::PcmFilter` to each direction with `set_capture_filter` and `set_render_filter`. Both default to off. Capture runs after echo control, render after decoding. Prepare and swap filters on a control thread. Keep the audio callback nonblocking and discard buffered speech on `reset`.
 

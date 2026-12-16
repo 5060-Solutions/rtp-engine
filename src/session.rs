@@ -1070,6 +1070,9 @@ fn telephone_event_packet(
     header.packet_bytes(&[event_code, end_flag | (volume & 0x3F), hi, lo])
 }
 
+#[cfg(all(feature = "device", any(target_os = "linux", test)))]
+mod capture;
+
 // Microphone capture: only exists with an audio device, like `run_audio_rx`.
 #[cfg(feature = "device")]
 fn run_audio_tx(
@@ -1182,28 +1185,33 @@ fn run_audio_tx(
     // Silence PCM buffer for muted/keepalive packets (one packet of silence)
     let mut silence_pcm: Vec<i16> = vec![0i16; samples_per_frame];
 
-    let cb_running = running.clone();
-    let cb_muted = muted.clone();
-    let cb_audio = audio.clone();
-    let mut cb_tone = tone.clone();
-    let cb_recorder = recorder_handle.clone();
-    let cb_resampler = tx_resampler.clone();
-    let cb_pending = pending_pcm.clone();
-    let cb_tap = tap;
-    let mut mic_packet_count = 0_u64;
+    // A rejected period consumes CPAL's closure. Make new callback state
+    // for a retry without adding a lock or allocation to the live callback.
+    let build_input = |config| {
+        let sample_buffer = sample_buffer.clone();
+        let filter = filter.clone();
+        let tx_level = tx_level.clone();
+        let cb_running = running.clone();
+        let cb_muted = muted.clone();
+        let cb_audio = audio.clone();
+        let mut cb_tone = tone.clone();
+        let cb_recorder = recorder_handle.clone();
+        let cb_resampler = tx_resampler.clone();
+        let cb_pending = pending_pcm.clone();
+        let cb_tap = tap.clone();
+        let mut mic_packet_count = 0_u64;
 
-    // Echo cancellation and noise suppression, if the host enabled them. Owned
-    // by this callback: it holds the framing remainder, so it cannot be shared.
-    let mut capture_path = voice.capture_path(native_rate);
-    // Mute stops feeding the canceller. Tracked so the stale partial frame from
-    // before the mute is not spliced onto the first frame after it.
-    let mut was_muted = false;
-    // Samples the device skipped, from its capture timestamps.
-    let mut continuity = crate::tx_health::CaptureContinuity::default();
-    let cb_gap_counters = counters.clone();
+        // Echo cancellation and noise suppression, if the host enabled them. Owned
+        // by this callback: it holds the framing remainder, so it cannot be shared.
+        let mut capture_path = voice.capture_path(native_rate);
+        // Mute stops feeding the canceller. Tracked so the stale partial frame from
+        // before the mute is not spliced onto the first frame after it.
+        let mut was_muted = false;
+        // Samples the device skipped, from its capture timestamps.
+        let mut continuity = crate::tx_health::CaptureContinuity::default();
+        let cb_gap_counters = counters.clone();
 
-    let stream = device
-        .build_input_stream(
+        device.build_input_stream(
             config,
             move |data: &[f32], info: &cpal::InputCallbackInfo| {
                 if !cb_running.load(Ordering::Relaxed) {
@@ -1320,7 +1328,13 @@ fn run_audio_tx(
             |err| log::error!("Audio input error: {}", err),
             None,
         )
-        .map_err(|e| Error::device(format!("Failed to build input stream: {}", e)))?;
+    };
+    #[cfg(target_os = "linux")]
+    let opened = capture::open(config, *default_config.buffer_size(), build_input);
+    #[cfg(not(target_os = "linux"))]
+    let opened = build_input(config);
+    let stream =
+        opened.map_err(|e| Error::device(format!("Failed to build input stream: {}", e)))?;
 
     stream
         .play()
