@@ -57,6 +57,8 @@ const LABEL_RTCP_SALT: u8 = 0x05;
 /// sources are refused, which bounds memory and costs only a peer that keeps
 /// changing SSRC its own audio.
 const MAX_RX_SOURCES: usize = 64;
+// The same limit per direction. Never evict a sender and reuse its index.
+const MAX_TX_SOURCES: usize = 64;
 
 /// The replay window size in packets (RFC 3711 §3.3.2 asks for at least 64).
 const REPLAY_WINDOW: u64 = 64;
@@ -109,9 +111,43 @@ impl ReplayWindow {
 /// The rollover counter and sequence number this context sends with.
 #[derive(Debug, Clone, Copy, Default)]
 struct SendState {
+    ssrc: u32,
     roc: u32,
     s_l: u16,
     initialized: bool,
+}
+
+impl SendState {
+    /// Select the counter for this packet. A packetizer can reserve a
+    /// whole picture before a canceled send skips the rest of the batch.
+    /// Only a newer packet may move the highest index forward.
+    fn counter(&mut self, seq: u16) -> u32 {
+        if !self.initialized {
+            self.initialized = true;
+            self.s_l = seq;
+            return self.roc;
+        }
+        let roc = estimate_roc(self.roc, self.s_l, seq);
+        if roc == self.roc.wrapping_add(1) || (roc == self.roc && seq > self.s_l) {
+            self.roc = roc;
+            self.s_l = seq;
+        }
+        roc
+    }
+}
+
+/// The nearest packet index relative to a known sequence in this stream.
+fn estimate_roc(roc: u32, highest: u16, seq: u16) -> u32 {
+    let diff = i32::from(seq) - i32::from(highest);
+    if diff > 0x8000 {
+        // A late packet from before the last wrap.
+        roc.wrapping_sub(1)
+    } else if diff < -0x8000 {
+        // A forward jump over zero.
+        roc.wrapping_add(1)
+    } else {
+        roc
+    }
 }
 
 /// What a receiver knows about one remote source: the ROC and sequence number
@@ -140,24 +176,14 @@ impl RecvState {
         if self.window.highest.is_none() {
             return self.roc;
         }
-        let diff = i32::from(seq) - i32::from(self.s_l);
-        if diff > 0x8000 {
-            // Numerically far ahead, so really a late packet from before the
-            // last wrap.
-            self.roc.wrapping_sub(1)
-        } else if diff < -0x8000 {
-            // Numerically far behind, so the sequence has wrapped.
-            self.roc.wrapping_add(1)
-        } else {
-            self.roc
-        }
+        estimate_roc(self.roc, self.s_l, seq)
     }
 }
 
 /// SRTP cryptographic context for a single media session.
 ///
-/// Maintains session keys, the rollover counter for sending, and per-source
-/// receive state with a replay window (RFC 3711 §3.3.2).
+/// Maintains session keys, per-source rollover counters for sending, and
+/// per-source receive state with a replay window (RFC 3711 §3.3.2).
 pub struct SrtpContext {
     session_key: [u8; SESSION_KEY_LEN],
     session_salt: [u8; SESSION_SALT_LEN],
@@ -165,7 +191,9 @@ pub struct SrtpContext {
     rtcp_session_key: [u8; SESSION_KEY_LEN],
     rtcp_session_salt: [u8; SESSION_SALT_LEN],
     rtcp_session_auth_key: [u8; SESSION_AUTH_KEY_LEN],
+    // The common one-source case needs no allocation or table lookup.
     tx: SendState,
+    additional_tx: Vec<SendState>,
     /// Receive state per remote SSRC, never evicted (see [`MAX_RX_SOURCES`]).
     rx: Vec<RecvState>,
     srtcp_index: u32,
@@ -223,6 +251,7 @@ impl SrtpContext {
             rtcp_session_salt,
             rtcp_session_auth_key,
             tx: SendState::default(),
+            additional_tx: Vec::new(),
             rx: Vec::new(),
             srtcp_index: 0,
             rtcp_rx: Vec::new(),
@@ -258,6 +287,11 @@ impl SrtpContext {
     }
 
     /// Encrypt and authenticate an RTP packet.
+    ///
+    /// Each outbound SSRC has its own sequence space (up to 64 per
+    /// context). Keep sequence gaps below half the 16-bit space. Never
+    /// protect different payloads with the same key, SSRC and packet index.
+    /// For retransmission, retain the original encrypted datagram.
     pub fn protect_rtp(&mut self, rtp_packet: &[u8]) -> Result<Vec<u8>> {
         let header_len =
             rtp_header_len(rtp_packet).ok_or_else(|| Error::rtp("RTP packet truncated"))?;
@@ -268,6 +302,7 @@ impl SrtpContext {
     }
 
     /// Encrypt an owned datagram and append the authentication tag.
+    /// The sequence requirements of [`Self::protect_rtp`] also apply here.
     /// Reserve [`AUTH_TAG_LEN`] bytes of spare capacity to avoid reallocating.
     /// Send the result only on success.
     pub fn protect_rtp_in_place(&mut self, packet: &mut Vec<u8>) -> Result<()> {
@@ -281,21 +316,33 @@ impl SrtpContext {
         let ssrc =
             u32::from_be_bytes([rtp_packet[8], rtp_packet[9], rtp_packet[10], rtp_packet[11]]);
 
-        // Update ROC for sending
-        if !self.tx.initialized {
-            self.tx.initialized = true;
-            log::debug!("SRTP TX: first packet, seq={seq}, ssrc={ssrc}");
-        } else if seq == 0 && self.tx.s_l == 0xFFFF {
-            self.tx.roc = self.tx.roc.wrapping_add(1);
-        }
-        self.tx.s_l = seq;
-
-        let iv = build_iv(&self.session_salt, ssrc, self.tx.roc, seq);
+        let roc = if !self.tx.initialized || self.tx.ssrc == ssrc {
+            self.tx.ssrc = ssrc;
+            self.tx.counter(seq)
+        } else {
+            self.additional_sender(ssrc)?.counter(seq)
+        };
+        let iv = build_iv(&self.session_salt, ssrc, roc, seq);
 
         aes_128_cm_encrypt(&self.session_key, &iv, &mut rtp_packet[header_len..])?;
-        let tag = compute_rtp_auth_tag(&self.session_auth_key, rtp_packet, self.tx.roc)?;
+        let tag = compute_rtp_auth_tag(&self.session_auth_key, rtp_packet, roc)?;
         rtp_packet.extend_from_slice(&tag);
         Ok(())
+    }
+
+    fn additional_sender(&mut self, ssrc: u32) -> Result<&mut SendState> {
+        if let Some(index) = self.additional_tx.iter().position(|s| s.ssrc == ssrc) {
+            return Ok(&mut self.additional_tx[index]);
+        }
+        if self.additional_tx.len() >= MAX_TX_SOURCES - 1 {
+            return Err(Error::srtp("too many outbound SRTP sources"));
+        }
+        let index = self.additional_tx.len();
+        self.additional_tx.push(SendState {
+            ssrc,
+            ..SendState::default()
+        });
+        Ok(&mut self.additional_tx[index])
     }
 
     /// Verify and decrypt an SRTP packet.
@@ -1078,6 +1125,81 @@ mod tests {
         let (tx, b64) = SrtpContext::generate().unwrap();
         let rx = SrtpContext::from_base64(&b64).unwrap();
         (tx, rx)
+    }
+
+    #[test]
+    fn sender_rollover_keeps_interleaved_sources_independent() {
+        let (mut tx, mut rx) = pair();
+        for (ssrc, seq) in [
+            (1, 65_534),
+            (2, 2),
+            (1, 1),
+            (2, 4),
+            (3, 65_533),
+            (3, 2),
+            (1, 2),
+        ] {
+            let plain = rtp_packet(ssrc, seq);
+            let wire = tx.protect_rtp(&plain).unwrap();
+            assert_eq!(rx.unprotect_rtp(&wire).unwrap(), plain);
+        }
+        assert_eq!(rx.rx_roc(1), Some(1));
+        assert_eq!(rx.rx_roc(2), Some(0));
+        assert_eq!(rx.rx_roc(3), Some(1));
+    }
+
+    #[test]
+    fn sender_rollover_limit_never_evicts_old_sources() {
+        let (mut tx, mut rx) = pair();
+        for ssrc in 0..u32::try_from(MAX_TX_SOURCES).unwrap() {
+            let wire = tx.protect_rtp(&rtp_packet(ssrc, 65_535)).unwrap();
+            rx.unprotect_rtp(&wire).unwrap();
+        }
+        let mut extra = rtp_packet(999, 1);
+        assert!(tx.protect_rtp_in_place(&mut extra).is_err());
+        assert_eq!(extra, rtp_packet(999, 1));
+        for ssrc in [0, 1] {
+            let wire = tx.protect_rtp(&rtp_packet(ssrc, 2)).unwrap();
+            rx.unprotect_rtp(&wire).unwrap();
+            assert_eq!(rx.rx_roc(ssrc), Some(1));
+        }
+    }
+
+    #[test]
+    fn sender_rollover_survives_a_skipped_packet_batch() {
+        // A video packetizer reserves a sequence range for a frame. If
+        // capture stops halfway through it, the next frame can skip zero.
+        for in_place in [false, true] {
+            for (before, after) in [(65533, 2), (65534, 0), (65535, 3)] {
+                let (mut tx, mut rx) = pair();
+                for seq in [before, after, after + 1] {
+                    let plain = rtp_packet(7, seq);
+                    let wire = if in_place {
+                        let mut owned = plain.clone();
+                        tx.protect_rtp_in_place(&mut owned).unwrap();
+                        owned
+                    } else {
+                        tx.protect_rtp(&plain).unwrap()
+                    };
+                    assert_eq!(rx.unprotect_rtp(&wire).unwrap(), plain);
+                    assert!(matches!(rx.unprotect_rtp(&wire), Err(Error::SrtpReplay)));
+                }
+                assert_eq!(tx.tx.roc, 1);
+                assert_eq!(rx.rx_roc(7), Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn sender_rollover_does_not_count_a_late_previous_fragment_twice() {
+        let (mut tx, mut rx) = pair();
+        for seq in [65_534, 0, 65_535, 1, 2] {
+            let plain = rtp_packet(7, seq);
+            let wire = tx.protect_rtp(&plain).unwrap();
+            assert_eq!(rx.unprotect_rtp(&wire).unwrap(), plain);
+        }
+        assert_eq!(tx.tx.roc, 1);
+        assert_eq!(rx.rx_roc(7), Some(1));
     }
 
     /// RFC 3711 §3.3.2: a packet that authenticates but was already received

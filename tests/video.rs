@@ -359,6 +359,35 @@ fn video_and_keyframe_requests_survive_srtp_and_srtcp() {
     assert!(contains_pli(&plain, SSRC));
 }
 
+#[cfg(feature = "srtp")]
+#[test]
+fn canceled_picture_can_skip_zero_before_a_protected_keyframe() {
+    use rtp_engine::SrtpContext;
+    let (mut protect, key) = SrtpContext::generate().unwrap();
+    let mut unprotect = SrtpContext::from_base64(&key).unwrap();
+    let mut tx = H264Packetizer::new(PT, SSRC, 65_534, 320).unwrap();
+    let mut rx = receiver();
+    let canceled = tx.packetize(1, &[&[0x65; 2400]]).unwrap();
+    assert!(canceled.iter().any(|p| p.header.sequence == 0));
+    // Only the first fragment leaves the sender. The rest of the batch
+    // was abandoned when the camera stopped sharing.
+    let wire = protect.protect_rtp(&canceled[0].to_bytes()).unwrap();
+    let plain = unprotect.unprotect_rtp(&wire).unwrap();
+    assert_eq!(rx.push_rtp(&plain, ms(0)), []);
+
+    let mut frames = Vec::new();
+    for packet in tx.packetize(4501, &[IDR]).unwrap() {
+        let mut wire = packet.to_bytes();
+        protect.protect_rtp_in_place(&mut wire).unwrap();
+        let plain = unprotect.unprotect_rtp_in_place(&mut wire).unwrap();
+        frames.extend(rx.push_rtp(plain, ms(50)));
+    }
+    frames.extend(rx.poll(ms(90)));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].timestamp, 4501);
+    assert_eq!(&frames[0].annex_b[4..], IDR);
+}
+
 proptest! {
     #[test]
     fn random_slices_round_trip_with_reordering(seq in any::<u16>(), ts in any::<u32>(), budget in 5usize..1400, body in proptest::collection::vec(any::<u8>(),1..7000)) {

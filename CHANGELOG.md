@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3
+
+- Keep SRTP audio and video working across a sequence wrap when a sender discards part of a packet batch. Late fragments from the previous cycle use their original counter.
+- Track up to 64 outbound SSRCs independently. The first source stays inline. Additional sources share no rollover state, and exceeding the limit returns an error.
+- Exercise canceled H.264 and VP8 pictures followed by fresh encrypted keyframes. The public API and codec defaults are unchanged.
+
 ## 0.2.2
 
 - Reuse audio packet and datagram storage with `AudioEncoder::encode_packets_into` and `StreamCore::packetize_into`. `MediaStream` now uses reusable sends and `ingest_in_place` for authenticated receive. Existing owned APIs remain available.

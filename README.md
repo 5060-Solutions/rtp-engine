@@ -183,6 +183,8 @@ For a long-running stream, keep one `stream::DatagramBatch` per sender. Send onl
 
 The `srtp` feature provides SRTP and SRTCP with AES-CM-128 and HMAC-SHA1-80. **Enabling the feature alone leaves plain RTP sessions unencrypted.** Supply separate inbound and outbound [contexts][srtp] through `SrtpPair` or `MediaSession::start_on_sockets_with_srtp_keys_and_devices`. Exchange keys over authenticated, confidential signaling. Keep keys and SDP crypto attributes out of logs.
 
+Starting in **0.2.3**, a sender can discard the rest of a packetized picture even when the sequence numbers cross zero. The next keyframe uses the correct rollover counter. Each context tracks up to 64 outbound SSRCs independently. Use a fresh SSRC when restarting a sequence with the same key and keep gaps below 32,768 packets. For a retransmission, retain the original encrypted datagram.
+
 ## Video
 
 Enable `video` for both payload formats. The application handles camera access, compression, playback, congestion control and pacing. Each sender takes one complete encoded picture and a 90 kHz timestamp. Set the payload budget after reserving space for network, RTP and security headers.
