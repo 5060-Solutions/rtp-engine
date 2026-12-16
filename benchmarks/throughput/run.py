@@ -56,14 +56,15 @@ def fixture(mode, size):
 def invoke(name, mode, size, n, data):
     program = "pjmedia" if name.startswith("pjmedia") else "rust"
     case = "owned" if name == "pjmedia-owned" else mode
-    return subprocess.check_output(
-        [f"./throughput-{program}", case, str(size), str(n)], input=data, timeout=30
-    )
+    args = [f"./throughput-{program}", case, str(size), str(n)]
+    if name == "rust-reuse":
+        args.append("reuse")
+    return subprocess.check_output(args, input=data, timeout=30)
 
 
 def compare(mode, size, count, repeats):
     data, expected = fixture(mode, size)
-    names = ["rust", "pjmedia"]
+    names = ["rust", "rust-reuse", "pjmedia"]
     if mode == "send":
         names.append("pjmedia-owned")
     for name in names:

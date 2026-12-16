@@ -69,37 +69,54 @@ fn main() -> rtp_engine::Result<()> {
 
 ## Size comparison
 
-How much code does it take to build one RTP packet? Three small programs read the same 160 bytes of encoded PCMU and emit the same 172 bytes on the wire. The benchmark checks every byte before measuring the stripped Linux ARM64 builds.
+Each program reads 160 encoded PCMU bytes and emits the same 172-byte packet. The Linux ARM64 probes separate the app’s runtime from the media library. The [native host](benchmarks/size/host.c) uses C startup and I/O and calls Rust for the header.
 
-| RTP library | Executable | Shared libraries¹ | Total |
+| Program | Executable | Shared libraries¹ | Total |
 | --- | ---: | ---: | ---: |
-| PJMEDIA 2.18 | 66 KiB | 66 KiB | **133 KiB** |
-| rtp-engine 0.2.0 | 261 KiB | 131 KiB | **391 KiB** |
+| rtp-engine 0.2.1 in a native host, static compiler runtime | 66 KiB | 0 KiB | **66 KiB** |
+| PJMEDIA 2.18 in a native host, either runtime setting | 66 KiB | 66 KiB | **133 KiB** |
+| rtp-engine in a native host, default linking | 66 KiB | 131 KiB | **197 KiB** |
+| rtp-engine in a standalone Rust CLI | 261 KiB | 131 KiB | **391 KiB** |
 | GStreamer 1.26.2 | 66 KiB | 5,092 KiB | **5.04 MiB** |
 
-¹ Each total counts linked libraries once, excluding glibc and its loader. Columns round independently. PJMEDIA and rtp-engine link statically into the probes. GStreamer uses Debian shared libraries, with plugins disabled. These numbers cover packet construction only.
+¹ Totals count linked libraries once, excluding system glibc and its loader. The compiler-runtime switch is `-static-libgcc`. It leaves glibc dynamically linked. Columns round independently.
 
-**With media enabled**, the standalone rtp-engine examples total 455 KiB for H.264, 455 KiB for VP8, 776 KiB for G.722 over SRTP and 1.01 MiB for Opus over SRTP. The video examples take encoded pictures as input. Audio includes encoding and decoding.
+**Where do the bytes go?** The Rust CLI already totals 391 KiB with a fixed header and no RTP library. Replacing the fixed header with rtp-engine adds 300 bytes of executable text and initialized data in this build. A native host can link the Rust header writer without pulling in Rust’s command-line startup and I/O.
 
-**Why is PJMEDIA smaller?** The Rust I/O control already weighs 391 KiB before adding RTP. It includes the linked parts of Rust’s standard library and 131 KiB of `libgcc_s`. The C control weighs 66 KiB and uses the system’s glibc. For this fixed packet the executable’s code and initialized data grew by 348 bytes with rtp-engine and 13,508 bytes with PJMEDIA. File alignment hides much of that change.
+The standalone **media demos** total 455 KiB for H.264, 455 KiB for VP8, 776 KiB for G.722 over SRTP and 1.01 MiB for Opus over SRTP. The video demos take encoded pictures as input. A full softphone also includes signaling, device access, UI and codecs.
 
 Run `./scripts/measure-size.sh` with Docker. [See the controls, exact byte counts and build settings][sizes].
 
 ## Performance
 
-Time to process one packet or one 20 ms voice frame on a single Linux ARM64 virtual CPU on an Apple M4 Max. Each row shows the median of 93 batch averages. Lower is faster.
+![Time per operation for a 160-byte packet. Rust with buffer reuse takes 4.46 ns to build, 2.40 ns to parse and 33.78 ns for PCMU round trip. PJMEDIA takes 8.79, 4.09 and 108.56 ns.](https://raw.githubusercontent.com/5060-Solutions/rtp-engine/main/assets/performance.svg)
 
-| Work | rtp-engine 0.2.0 | PJMEDIA 2.18 |
-| --- | ---: | ---: |
-| Build RTP with 160 payload bytes | 30.82 ns | 8.90 ns |
-| Parse RTP with 160 payload bytes | 17.07 ns | 4.10 ns |
-| Build RTP with 1,200 payload bytes | 38.92 ns | 26.27 ns |
-| Parse RTP with 1,200 payload bytes | 17.08 ns | 4.09 ns |
-| G.711 μ-law encode → RTP → parse → decode | 424.81 ns | 117.33 ns |
+Median of 93 batch averages per case on one Linux ARM64 virtual CPU on an Apple M4 Max. Each pair of bars has its own scale. Lower is faster.
 
-PJMEDIA was faster here. It reuses a packet buffer and uses G.711 lookup tables. Rust returns a fresh datagram and computes sample conversions. With a fresh C buffer the short send took 11.77 ns. The voice difference is **0.31 µs per 20 ms frame** before sockets, encryption, device and playback costs.
+| Work | Rust, reused buffer | Rust, owned API | PJMEDIA 2.18, reused buffer |
+| --- | ---: | ---: | ---: |
+| Build RTP with 160 payload bytes | **4.46 ns** | 14.73 ns | 8.79 ns |
+| Parse RTP with 160 payload bytes | **2.40 ns** | 6.37 ns | 4.09 ns |
+| Build RTP with 1,200 payload bytes | **18.50 ns** | 31.02 ns | 23.25 ns |
+| Parse RTP with 1,200 payload bytes | **2.38 ns** | 6.41 ns | 4.09 ns |
+| PCMU encode → RTP → parse → decode | **33.78 ns** | 39.98 ns | 108.56 ns |
 
-Run `./scripts/measure-performance.sh` with Docker. The [benchmark][performance] checks wire bytes and decoded samples and reports throughput and p95 batch times.
+**For a busy media loop**, reuse one datagram buffer per sender and borrow the received payload. `RtpView` validates header extensions and padding without allocating. The owned API is convenient when a packet needs to outlive the receive buffer.
+
+```rust
+use rtp_engine::rtp::{RtpHeader, RtpView};
+
+let mut wire = [0_u8; 1500];
+let header = RtpHeader::new(0, 42, 8_000, 7);
+let n = header.write_packet(&[0xff; 160], &mut wire).unwrap();
+let view = RtpView::parse(&wire[..n]).unwrap();
+assert_eq!(view.payload.len(), 160);
+assert_eq!(view.sequence, 42);
+```
+
+The owned Rust API still takes more time than PJMEDIA on packet-only operations. One 20 ms PCMU frame took 424.81 ns on [0.2.0][previous-performance] and 39.98 ns through the same API on 0.2.1. These measurements exclude sockets, encryption, scheduling, devices and playout.
+
+Run `./scripts/measure-performance.sh`. [Inspect the implementations, raw timings, allocation controls and p95 values][performance].
 
 ## Audio
 
@@ -250,6 +267,6 @@ Choose either the [MIT License](https://github.com/5060-Solutions/rtp-engine/blo
 [vp8-example]: https://github.com/5060-Solutions/rtp-engine/blob/main/examples/vp8.rs
 [rfc-h264]: https://www.rfc-editor.org/rfc/rfc6184
 [rfc-vp8]: https://www.rfc-editor.org/rfc/rfc7741
-[performance]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/throughput
+[previous-performance]: https://github.com/5060-Solutions/rtp-engine/blob/927cc53/benchmarks/throughput/README.md\n[performance]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/throughput
 [sizes]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/size
 [interop]: https://github.com/5060-Solutions/rtp-engine/blob/main/tests/ffmpeg_interop.rs

@@ -38,6 +38,8 @@ WORKDIR /work
 COPY benchmarks/size/*.c benchmarks/size/build-c.sh benchmarks/size/measure.py ./
 RUN sh build-c.sh
 WORKDIR /work/engine
+COPY benchmarks/size/host.c benchmarks/size/host.rs benchmarks/size/host.sh /work/
+RUN cargo build --release --locked --no-default-features --lib && sh /work/host.sh
 COPY benchmarks/size/control.rs examples/control.rs
 COPY benchmarks/size/packet.rs examples/packet.rs
 RUN cargo build --locked --release --no-default-features --example packet --example control \

@@ -24,7 +24,7 @@ mod stats;
 #[cfg(feature = "video")]
 pub mod video;
 
-pub use header::{RtpHeader, RtpPacket};
+pub use header::{RtpHeader, RtpPacket, RtpView};
 pub use quality::{RxQuality, RxQualitySnapshot};
 pub use rtcp::{
     ReportBlock, RtcpPacket, RtcpReports, build_rtcp_bye, build_rtcp_rr, build_rtcp_rr_with_timing,
@@ -34,22 +34,13 @@ pub use rtcp::{
 pub(crate) use stats::log_milestone;
 pub use stats::{RemoteReport, RtpCounters, RtpStats, RxDiagnostics, TxHealth};
 
-/// Parse an RTP packet header and return the payload type and payload data.
-///
-/// Returns `None` if the packet is too short or malformed.
+/// Return an owned header and a borrowed payload, including any padding.
+/// Use [`RtpView::parse`] to validate and remove padding and to borrow
+/// CSRCs and extensions without allocating.
+#[inline]
 pub fn parse_rtp(data: &[u8]) -> Option<(RtpHeader, &[u8])> {
-    if data.len() < 12 {
-        return None;
-    }
-
-    let header = RtpHeader::parse(data)?;
-    let payload_offset = header.header_length();
-
-    if payload_offset <= data.len() {
-        Some((header, &data[payload_offset..]))
-    } else {
-        None
-    }
+    let view = RtpView::with_padding(data)?;
+    Some((view.to_header(), view.payload))
 }
 
 /// Parse just the payload type from an RTP packet.

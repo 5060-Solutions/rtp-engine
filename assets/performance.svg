@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="324" viewBox="0 0 1120 324" role="img" aria-labelledby="title desc">
+  <title id="title">RTP processing time per 160-byte audio packet</title>
+  <desc id="desc">Median of 93 batches per test on Linux ARM64. Each pair of bars shares a scale starting at zero. Shorter is faster.</desc>
+  <rect width="1120" height="324" rx="22" fill="#0E1422"/>
+  <g font-family="system-ui, sans-serif" fill="#F4F5F2">
+    <text x="46" y="53" font-size="28" font-weight="650">160-byte audio packets</text>
+    <text x="1074" y="53" text-anchor="end" font-size="22" fill="#BDD1E6">Time per operation · lower is faster</text>
+    <circle cx="54" cy="92" r="8" fill="#0EA5E9"/>
+    <text x="74" y="99" font-size="21">rtp-engine 0.2.1 · reused buffer</text>
+    <circle cx="459" cy="92" r="8" fill="#8BDCCF"/>
+    <text x="479" y="99" font-size="21">PJMEDIA 2.18 · reused buffer</text>
+    <path d="M46 127H1074" stroke="#36516a"/>
+    <text x="46" y="172" font-size="25" font-weight="600">Build RTP</text>
+    <rect x="46" y="205" width="95.457" height="19" rx="5" fill="#0EA5E9"/>
+    <text x="249" y="222" font-family="monospace" font-size="21" fill="#0EA5E9">4.46 ns</text>
+    <rect x="46" y="253" width="188.000" height="19" rx="5" fill="#8BDCCF"/>
+    <text x="249" y="270" font-family="monospace" font-size="21" fill="#8BDCCF">8.79 ns</text>
+    <text x="400" y="172" font-size="25" font-weight="600">Parse RTP</text>
+    <rect x="400" y="205" width="110.117" height="19" rx="5" fill="#0EA5E9"/>
+    <text x="603" y="222" font-family="monospace" font-size="21" fill="#0EA5E9">2.40 ns</text>
+    <rect x="400" y="253" width="188.000" height="19" rx="5" fill="#8BDCCF"/>
+    <text x="603" y="270" font-family="monospace" font-size="21" fill="#8BDCCF">4.09 ns</text>
+    <text x="754" y="172" font-size="25" font-weight="600">PCMU round trip</text>
+    <rect x="754" y="205" width="58.508" height="19" rx="5" fill="#0EA5E9"/>
+    <text x="957" y="222" font-family="monospace" font-size="21" fill="#0EA5E9">33.78 ns</text>
+    <rect x="754" y="253" width="188.000" height="19" rx="5" fill="#8BDCCF"/>
+    <text x="957" y="270" font-family="monospace" font-size="21" fill="#8BDCCF">108.56 ns</text>
+  </g>
+</svg>

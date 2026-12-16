@@ -63,7 +63,11 @@ impl RtpSockets {
     }
 
     /// Bind `rtp_port` for RTP and `rtp_port + 1` for RTCP, on all interfaces.
+    /// Passing zero allocates an adjacent pair, like [`Self::allocate`].
     pub async fn bind(rtp_port: u16) -> Result<Self> {
+        if rtp_port == 0 {
+            return Self::allocate().await;
+        }
         let rtcp_port = rtp_port.checked_add(1).ok_or_else(|| {
             Error::invalid_parameter(format!("RTP port {rtp_port} has no port above it for RTCP"))
         })?;
@@ -84,6 +88,12 @@ impl RtpSockets {
         &self.rtp
     }
 
+    /// The paired control socket for application-driven RTP streams, such
+    /// as video receivers sending picture loss indications.
+    pub fn rtcp(&self) -> &UdpSocket {
+        &self.rtcp
+    }
+
     pub(crate) fn into_parts(self) -> (UdpSocket, UdpSocket) {
         (self.rtp, self.rtcp)
     }
@@ -100,6 +110,30 @@ impl fmt::Debug for RtpSockets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn application_streams_can_use_both_reserved_sockets() {
+        let pair = RtpSockets::bind(0).await.unwrap();
+        let port = pair.port();
+        assert_ne!(port, 0);
+        assert_eq!(port % 2, 0);
+        assert_eq!(pair.rtp().local_addr().unwrap().port(), port);
+        assert_eq!(pair.rtcp().local_addr().unwrap().port(), port + 1);
+        pair.rtp()
+            .send_to(b"test", ("127.0.0.1", port + 1))
+            .await
+            .unwrap();
+        let mut received = [0; 4];
+        let (_, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            pair.rtcp().recv_from(&mut received),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&received, b"test");
+        assert_eq!(from.port(), port);
+    }
 
     #[tokio::test]
     async fn allocate_holds_an_even_port_and_the_one_above_it() {

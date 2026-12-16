@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1
+
+- Encode and decode G.711 μ-law and A-law without a per-sample segment search. Tests compare every possible input with 0.2.0.
+- Build a packet with one allocation or write it directly into caller-owned storage with `RtpHeader::write_packet` and `RtpPacket::write_to`.
+- Parse a borrowed `RtpView` including CSRCs and header extensions. The view validates and removes padding. The original `parse_rtp` API retains its padding behavior.
+- Expose the reserved control socket through `RtpSockets::rtcp` for video feedback. Binding port zero now reserves a real adjacent pair.
+- Added in-place SRTP protection and authenticated decryption. The receive path checks the tag and replay window before modifying the packet.
+- Device audio now parses each datagram once and validates it before learning a symmetric RTP destination. Video and headless audio use borrowed parsing.
+- Extended the [throughput](benchmarks/throughput) and [binary size](benchmarks/size) comparisons with PJMEDIA.
+
 ## 0.2.0
 
 ### Upgrading from 0.1.0
