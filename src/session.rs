@@ -23,10 +23,16 @@ use crate::rtp::RtpHeader;
 use crate::rtp::{RtpCounters, RtpStats, build_rtcp_rr_with_timing, build_rtcp_sr};
 #[cfg(feature = "device")]
 use crate::rtp::{parse_rtp, parse_sequence, parse_timestamp};
-use crate::tone::{ToneConsumer, ToneInjector, ToneSpec};
+#[cfg(feature = "device")]
+use crate::tone::ToneConsumer;
+use crate::tone::{ToneInjector, ToneSpec};
 
 #[cfg(feature = "srtp")]
 use crate::srtp::SrtpContext;
+// Shared internal constructors take None on plain RTP builds. An
+// uninhabited type keeps a crypto context impossible in those builds.
+#[cfg(not(feature = "srtp"))]
+type SrtpContext = std::convert::Infallible;
 
 #[cfg(feature = "device")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -382,8 +388,8 @@ impl MediaSession {
         let tone = Arc::new(ToneInjector::new());
         // One position for what is sent, shared by the microphone callback and
         // the keepalive loop, which take turns; one for what is played here.
-        let outgoing_tone = tone.consumer();
-        let local_tone = tone.consumer();
+        #[cfg(feature = "device")]
+        let (outgoing_tone, local_tone) = (tone.consumer(), tone.consumer());
         let ssrc: u32 = rand::random();
         let counters = RtpCounters::new(codec_type.name());
         let learned_remote: Arc<std::sync::Mutex<Option<SocketAddr>>> =
@@ -2164,7 +2170,7 @@ fn remote_report_on(
 /// counted, and every drop by its reason, in `counters`; the first drop of
 /// each kind, and then only now and again, is logged at warn. Keys are never
 /// logged.
-#[cfg(any(feature = "device", test))]
+#[cfg(feature = "device")]
 fn rx_datagram(
     datagram: &[u8],
     from: SocketAddr,
@@ -2217,7 +2223,7 @@ fn rx_datagram(
 
 /// Whether a packet with payload type `pt` is the session's audio
 /// (`expected`). Anything else is counted, by type, in `counters`.
-#[cfg(any(feature = "device", test))]
+#[cfg(feature = "device")]
 fn is_audio_payload(pt: u8, expected: u8, counters: &RtpCounters) -> bool {
     if pt == expected {
         return true;

@@ -79,6 +79,7 @@ struct StoredReport {
 
 /// Whether the `n`th occurrence of a failure is worth a log line: the first,
 /// the 50th, and every 500th. A peer on the wrong key fails every packet.
+#[cfg(any(feature = "device", test))]
 pub(crate) fn log_milestone(n: u64) -> bool {
     n == 1 || n == 50 || (n > 0 && n.is_multiple_of(500))
 }
