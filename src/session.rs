@@ -3,9 +3,11 @@
 //! The `MediaSession` struct orchestrates the complete audio pipeline:
 //! microphone capture → encoding → RTP transmission → reception → decoding → speaker playback.
 
+mod sender;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::net::UdpSocket;
 
 use crate::audio_proc::VoiceProcessor;
@@ -81,18 +83,11 @@ pub struct MediaSession {
     counters: RtpCounters,
     codec: CodecType,
     learned_remote: Arc<std::sync::Mutex<Option<SocketAddr>>>,
-    rtp_socket: Arc<UdpSocket>,
+    sender: sender::Sender,
     ssrc: u32,
     remote_addr: SocketAddr,
-    /// The outbound RTP sequence number and timestamp, shared with the audio
-    /// TX thread. DTMF reads them so its packets continue the same stream
-    /// rather than jumping to a random sequence inside the audio SSRC.
-    tx_seq: Arc<AtomicU16>,
+    /// The media clock at the start of a new telephone event.
     tx_ts: Arc<AtomicU32>,
-    /// The TX SRTP context, kept so DTMF can be encrypted. Without it every
-    /// digit went out in the clear on an SDES call and the far end dropped it.
-    #[cfg(feature = "srtp")]
-    tx_srtp: Option<SharedSrtp>,
     /// The telephone-event payload type to send DTMF on (RFC 4733). 101 is the
     /// near-universal default; `set_dtmf_payload_type` overrides it with the
     /// value negotiated from the peer's SDP.
@@ -487,24 +482,29 @@ impl MediaSession {
                 .parse()
                 .unwrap_or(remote_addr);
 
-        // The outbound sequence and timestamp counters, shared by the audio
-        // TX thread, the keepalive sender and DTMF so they form one stream.
-        let tx_seq = Arc::new(AtomicU16::new(rand::random()));
+        // Microphone, keepalive and telephone events share one SSRC.
+        let sender = sender::Writer {
+            socket: rtp_socket.clone(),
+            remote: remote_addr,
+            learned: learned_remote.clone(),
+            running: running.clone(),
+            counters: counters.clone(),
+            #[cfg(feature = "srtp")]
+            srtp: tx_srtp.clone(),
+        }
+        .start(rand::random());
         let tx_ts = Arc::new(AtomicU32::new(rand::random()));
         let tx_payload_type = Arc::new(std::sync::atomic::AtomicU8::new(codec_type.payload_type()));
 
         // Start TX thread (microphone → RTP)
         #[cfg(feature = "device")]
         {
-            let tx_socket = rtp_socket.clone();
-            let tx_seq_ref = tx_seq.clone();
+            let tx_sender = sender.clone();
             let tx_ts_ref = tx_ts.clone();
             let tx_pt_ref = tx_payload_type.clone();
             let tx_muted = muted.clone();
             let tx_running = running.clone();
             let tx_counters = counters.clone();
-            let tx_learned = learned_remote.clone();
-            let tx_srtp_ctx = tx_srtp.clone();
             let tx_recorder = tx_recorder_handle.clone();
 
             let tx_input_device = input_device_name.clone();
@@ -518,19 +518,15 @@ impl MediaSession {
             std::thread::spawn(move || {
                 crate::audio_tap::run_closing_tap(&tx_tap_close, || {
                     if let Err(e) = run_audio_tx(
-                        tx_socket,
-                        remote_addr,
+                        tx_sender,
                         ssrc,
                         codec_type,
-                        tx_seq_ref,
                         tx_ts_ref,
                         tx_pt_ref,
                         tx_muted,
                         tx_running,
                         encoder,
                         tx_counters,
-                        tx_learned,
-                        tx_srtp_ctx,
                         tx_recorder,
                         tx_input_device,
                         tx_level_ref,
@@ -635,7 +631,7 @@ impl MediaSession {
             counters,
             codec: codec_type,
             learned_remote,
-            rtp_socket,
+            sender,
             ssrc,
             remote_addr,
             recorder: Arc::new(std::sync::Mutex::new(None)),
@@ -645,10 +641,7 @@ impl MediaSession {
             tx_level,
             rx_level,
             voice,
-            tx_seq,
             tx_ts,
-            #[cfg(feature = "srtp")]
-            tx_srtp,
             dtmf_payload_type: std::sync::atomic::AtomicU8::new(101),
             dtmf_clock_rate: AtomicU32::new(8000),
             tx_payload_type,
@@ -767,16 +760,8 @@ impl MediaSession {
             }
         };
 
-        let socket = self.rtp_socket.clone();
+        let sender = self.sender.clone();
         let ssrc = self.ssrc;
-        let dest = self
-            .learned_remote
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .unwrap_or(self.remote_addr);
-        let counters = self.counters.clone();
-        let seq = self.tx_seq.clone();
         // One timestamp for the whole event: it marks when the tone began
         // (RFC 4733 §2.1). Snapshot the audio stream's current timestamp and
         // put it on the event payload's clock, which is where the event's
@@ -789,57 +774,28 @@ impl MediaSession {
         );
         let durations = dtmf_durations(event_rate);
         let pt = self.dtmf_payload_type.load(Ordering::Relaxed);
-        #[cfg(feature = "srtp")]
-        let srtp = self.tx_srtp.clone();
 
         tokio::spawn(async move {
-            let volume: u8 = 10;
-
-            // Build one telephone-event RTP packet.
-            let build = |marker: bool, is_end: bool, duration: u16| -> Vec<u8> {
-                let current_seq = seq.fetch_add(1, Ordering::Relaxed);
-                telephone_event_packet(
-                    pt,
-                    current_seq,
-                    event_ts,
-                    ssrc,
-                    event_code,
-                    volume,
-                    marker,
-                    is_end,
-                    duration,
-                )
-            };
-
-            // Protect with SRTP when the call is encrypted; send plain otherwise.
-            let send = |packet: Vec<u8>| {
-                #[cfg(feature = "srtp")]
-                let packet = protect_for_send(srtp.as_ref(), packet, seal_rtp);
-                let socket = socket.clone();
-                let counters = counters.clone();
-                async move {
-                    #[cfg(feature = "srtp")]
-                    let Some(packet) = packet else {
-                        return;
-                    };
-                    if socket.send_to(&packet, dest).await.is_ok() {
-                        counters.record_sent(packet.len() as u64);
-                    }
-                }
-            };
-
             for (i, &duration) in durations.iter().enumerate() {
                 let is_end = i == durations.len() - 1;
-                send(build(i == 0, is_end, duration)).await;
-
-                // The end packet is sent three times total for resilience
-                // against loss, as recommended for the final event report.
-                if is_end {
-                    for _ in 0..2 {
-                        send(build(false, true, duration)).await;
+                // Repeat the final report three times for resilience to loss.
+                let reports = if is_end { 3 } else { 1 };
+                for copy in 0..reports {
+                    let packet = telephone_event_packet(
+                        pt,
+                        0,
+                        event_ts,
+                        ssrc,
+                        event_code,
+                        10,
+                        i == 0 && copy == 0,
+                        is_end,
+                        duration,
+                    );
+                    if !sender.telephone_event(packet).await {
+                        return;
                     }
                 }
-
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         });
@@ -1036,6 +992,7 @@ impl MediaSession {
     /// Stop the media session.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        self.sender.stop();
         // End any listener's stream: nothing more will be published, and a
         // caption task parked in `recv` would otherwise wait forever.
         #[cfg(feature = "device")]
@@ -1116,19 +1073,15 @@ fn telephone_event_packet(
 // Microphone capture: only exists with an audio device, like `run_audio_rx`.
 #[cfg(feature = "device")]
 fn run_audio_tx(
-    socket: Arc<UdpSocket>,
-    remote: SocketAddr,
+    sender: sender::Sender,
     ssrc: u32,
     codec_type: CodecType,
-    seq: Arc<AtomicU16>,
     ts: Arc<AtomicU32>,
     payload_type: Arc<std::sync::atomic::AtomicU8>,
     muted: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     encoder: Box<dyn AudioEncoder>,
     counters: RtpCounters,
-    learned_remote: Arc<std::sync::Mutex<Option<SocketAddr>>>,
-    _srtp: Option<SharedSrtp>,
     recorder_handle: Arc<std::sync::Mutex<Option<RecorderHandle>>>,
     input_device_name: Option<String>,
     tx_level: Arc<AtomicU32>,
@@ -1187,23 +1140,24 @@ fn run_audio_tx(
         codec_type.clock_rate()
     );
 
-    // Create a multi-threaded runtime for async UDP sends from audio callback
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .map_err(|e| Error::device(format!("Failed to create TX runtime: {}", e)))?;
-    let rt_handle = rt.handle().clone();
-
     // The RTP timestamp advances by one packet's worth of the codec's media
     // clock: 160 for the 8 kHz codecs, 960 for Opus. This is per *packet*,
     // not per codec frame — G.729's frame is 10 ms, and striding by that
     // while sending 20 ms packets ran its timestamp at half speed.
     let rtp_ts_stride = codec_type.rtp_ticks_per_packet();
-    let encoder = Arc::new(std::sync::Mutex::new(TxEncoder {
-        encoder,
-        scratch: Vec::new(),
-        audio_end: None,
+    let audio = Arc::new(std::sync::Mutex::new(sender::Audio {
+        packetizer: TxEncoder {
+            encoder,
+            scratch: Vec::new(),
+            audio_end: None,
+        },
+        sender,
+        ts,
+        stride: rtp_ts_stride,
+        payload_type,
+        ssrc,
+        dtx,
+        mic_started: false,
     }));
     let sample_buffer = Arc::new(std::sync::Mutex::new(Vec::<f32>::with_capacity(1024)));
     let samples_per_frame = codec_type.pcm_samples_per_packet();
@@ -1230,28 +1184,13 @@ fn run_audio_tx(
 
     let cb_running = running.clone();
     let cb_muted = muted.clone();
-    let cb_seq = seq.clone();
-    let cb_ts = ts.clone();
-    let cb_encoder = encoder.clone();
-    let cb_dtx = dtx.clone();
+    let cb_audio = audio.clone();
     let mut cb_tone = tone.clone();
-    let cb_socket = socket.clone();
-    let cb_learned = learned_remote.clone();
-    let cb_counters = counters.clone();
-    let cb_rt = rt_handle.clone();
     let cb_recorder = recorder_handle.clone();
     let cb_resampler = tx_resampler.clone();
     let cb_pending = pending_pcm.clone();
-    let cb_pt = payload_type.clone();
     let cb_tap = tap;
-    #[cfg(feature = "srtp")]
-    let cb_srtp = _srtp.clone();
-
-    // Counter for logging mic audio packets (only log periodically to avoid spam)
-    let mic_packet_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let cb_mic_count = mic_packet_count.clone();
-    let first_audio_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cb_first_logged = first_audio_logged.clone();
+    let mut mic_packet_count = 0_u64;
 
     // Echo cancellation and noise suppression, if the host enabled them. Owned
     // by this callback: it holds the framing remainder, so it cannot be shared.
@@ -1360,45 +1299,20 @@ fn run_audio_tx(
                             rec.add_samples(&pcm);
                         }
 
-                        let pt = cb_pt.load(Ordering::Relaxed);
-                        let packets = match cb_encoder.lock() {
-                            Ok(mut tx) => {
-                                tx.encoder.set_dtx(cb_dtx.load(Ordering::Relaxed));
-                                tx.packets(&pcm, &cb_seq, &cb_ts, rtp_ts_stride, pt, ssrc)
-                            }
+                        let queued = match cb_audio.lock() {
+                            Ok(mut tx) => tx.capture(&pcm),
                             Err(_) => continue,
                         };
-                        for (current_seq, packet) in packets {
-                            #[cfg(feature = "srtp")]
-                            let Some(send_packet) =
-                                protect_for_send(cb_srtp.as_ref(), packet, seal_rtp)
-                            else {
-                                continue;
-                            };
-
-                            #[cfg(not(feature = "srtp"))]
-                            let send_packet = packet;
-
-                            cb_counters.record_sent(send_packet.len() as u64);
-
-                            // Log first audio packet and then periodically (every 50 packets = ~1 second)
-                            let count = cb_mic_count.fetch_add(1, Ordering::Relaxed);
-                            if !cb_first_logged.swap(true, Ordering::Relaxed) {
-                                log::info!("Audio TX: first mic packet captured, rms={:.4}", rms);
-                            } else if count.is_multiple_of(50) {
+                        if queued > 0 {
+                            let first = mic_packet_count == 0;
+                            mic_packet_count += queued;
+                            if first {
+                                log::info!("Audio TX: first mic packet captured, rms={rms:.4}");
+                            } else if mic_packet_count.is_multiple_of(50) {
                                 log::debug!(
-                                    "Audio TX: sent {} mic packets, seq={}, rms={:.4}",
-                                    count + 1,
-                                    current_seq,
-                                    rms
+                                    "Audio TX: queued {mic_packet_count} mic packets, rms={rms:.4}"
                                 );
                             }
-
-                            let dest = cb_learned.lock().ok().and_then(|g| *g).unwrap_or(remote);
-                            let socket = cb_socket.clone();
-                            cb_rt.spawn(async move {
-                                let _ = socket.send_to(&send_packet, dest).await;
-                            });
                         }
                     }
                 }
@@ -1424,15 +1338,9 @@ fn run_audio_tx(
     // This ensures NAT pinholes stay open and symmetric RTP works even without mic input
     let keepalive_running = running.clone();
     let keepalive_muted = muted.clone();
-    let keepalive_socket = socket.clone();
-    let keepalive_learned = learned_remote.clone();
     let keepalive_counters = counters.clone();
-    let keepalive_encoder = encoder.clone();
-    let keepalive_dtx = dtx;
     let mut keepalive_tone = tone;
     let keepalive_recorder = recorder_handle.clone();
-    #[cfg(feature = "srtp")]
-    let keepalive_srtp = _srtp.clone();
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -1459,7 +1367,8 @@ fn run_audio_tx(
                 }
             };
 
-            // Send initial NAT punch packets immediately (5 packets over 100ms)
+            // Fill up to five slots while the device starts. Live audio
+            // opens the same pinhole and must not alternate with silence.
             for _ in 0..5 {
                 // Not counted: these slots run while the call's devices are
                 // still opening, which says nothing about the machine.
@@ -1469,37 +1378,12 @@ fn run_audio_tx(
                 }
 
                 punch_frame(&mut silence_pcm);
-                let pt = payload_type.load(Ordering::Relaxed);
-                let packets = match keepalive_encoder.lock() {
-                    Ok(mut tx) => {
-                        tx.encoder.set_dtx(keepalive_dtx.load(Ordering::Relaxed));
-                        tx.packets(&silence_pcm, &seq, &ts, rtp_ts_stride, pt, ssrc)
-                    }
-                    Err(_) => Vec::new(),
-                };
-                for (_, packet) in packets {
-                    #[cfg(feature = "srtp")]
-                    let Some(send_packet) =
-                        protect_for_send(keepalive_srtp.as_ref(), packet, seal_rtp)
-                    else {
-                        continue;
-                    };
-
-                    #[cfg(not(feature = "srtp"))]
-                    let send_packet = packet;
-
-                    keepalive_counters.record_sent(send_packet.len() as u64);
-
-                    let dest = keepalive_learned
-                        .lock()
-                        .ok()
-                        .and_then(|g| *g)
-                        .unwrap_or(remote);
-                    let _ = keepalive_socket.send_to(&send_packet, dest).await;
+                if let Ok(mut tx) = audio.lock()
+                    && !tx.punch(&silence_pcm)
+                {
+                    break;
                 }
             }
-
-            log::info!("Sent initial NAT punch packets to {}", remote);
 
             // Continue sending keepalive silence packets when muted (every 20ms)
             while keepalive_running.load(Ordering::Relaxed) {
@@ -1518,33 +1402,8 @@ fn run_audio_tx(
                 }
 
                 keepalive_frame(&mut silence_pcm, &mut keepalive_tone, &keepalive_recorder);
-                let pt = payload_type.load(Ordering::Relaxed);
-                let packets = match keepalive_encoder.lock() {
-                    Ok(mut tx) => {
-                        tx.encoder.set_dtx(keepalive_dtx.load(Ordering::Relaxed));
-                        tx.packets(&silence_pcm, &seq, &ts, rtp_ts_stride, pt, ssrc)
-                    }
-                    Err(_) => Vec::new(),
-                };
-                for (_, packet) in packets {
-                    #[cfg(feature = "srtp")]
-                    let Some(send_packet) =
-                        protect_for_send(keepalive_srtp.as_ref(), packet, seal_rtp)
-                    else {
-                        continue;
-                    };
-
-                    #[cfg(not(feature = "srtp"))]
-                    let send_packet = packet;
-
-                    keepalive_counters.record_sent(send_packet.len() as u64);
-
-                    let dest = keepalive_learned
-                        .lock()
-                        .ok()
-                        .and_then(|g| *g)
-                        .unwrap_or(remote);
-                    let _ = keepalive_socket.send_to(&send_packet, dest).await;
+                if let Ok(mut tx) = audio.lock() {
+                    tx.queue(&silence_pcm);
                 }
             }
         });
@@ -1555,7 +1414,6 @@ fn run_audio_tx(
     }
 
     drop(stream);
-    drop(rt); // Shutdown the TX runtime after stream is done
     Ok(())
 }
 
@@ -1600,38 +1458,33 @@ struct TxEncoder {
 
 #[cfg(feature = "device")]
 impl TxEncoder {
-    /// Encode one packet's worth of `pcm` into plaintext RTP, numbered and
-    /// clocked from the shared counters: usually one packet; with DTX none
-    /// in silence, or two at a talkspurt boundary. The RTP clock advances
-    /// one packet's worth either way. Returns each packet's sequence number
-    /// and bytes.
-    fn packets(
-        &mut self,
+    /// Borrow the encoder scratch space through enqueue. A concurrent
+    /// keepalive cannot pass a captured packet between timestamp allocation
+    /// and the handoff to the writer.
+    fn packets<'a>(
+        &'a mut self,
         pcm: &[i16],
-        seq: &AtomicU16,
         ts: &AtomicU32,
         stride: u32,
         pt: u8,
         ssrc: u32,
-    ) -> Vec<(u16, Vec<u8>)> {
+    ) -> impl ExactSizeIterator<Item = Vec<u8>> + 'a {
         let base = ts.fetch_add(stride, Ordering::Relaxed);
         let encoded = self.encoder.encode_packets_into(pcm, &mut self.scratch);
-        let mut out = Vec::with_capacity(encoded.len());
-        for p in encoded {
+        let audio_end = &mut self.audio_end;
+        encoded.iter().map(move |p| {
             let t = base.wrapping_add(p.offset);
-            let s = seq.fetch_add(1, Ordering::Relaxed);
-            let mut header = RtpHeader::new(pt, s, t, ssrc);
-            if self.audio_end.is_some_and(|end| end != t) {
+            let mut header = RtpHeader::new(pt, 0, t, ssrc);
+            if audio_end.is_some_and(|end| end != t) {
                 header = header.with_marker();
             }
-            self.audio_end = Some(t.wrapping_add(p.duration));
+            *audio_end = Some(t.wrapping_add(p.duration));
             #[cfg(feature = "srtp")]
             let tailroom = crate::srtp::AUTH_TAG_LEN;
             #[cfg(not(feature = "srtp"))]
             let tailroom = 0;
-            out.push((s, header.packet_with_tailroom(&p.payload, tailroom)));
-        }
-        out
+            header.packet_with_tailroom(&p.payload, tailroom)
+        })
     }
 }
 
@@ -2714,12 +2567,13 @@ mod tx_encoder_tests {
             scratch: Vec::new(),
             audio_end: None,
         };
-        let (seq, ts) = (AtomicU16::new(7), AtomicU32::new(1000));
+        let (mut seq, ts) = (7_u16, AtomicU32::new(1000));
         let mut sent = Vec::new();
         for (n, pcm) in frames.iter().enumerate() {
-            for (s, bytes) in tx.packets(pcm, &seq, &ts, 160, 18, 42) {
+            for mut bytes in tx.packets(pcm, &ts, 160, 18, 42) {
+                sender::number(&mut bytes, &mut seq);
                 let h = RtpHeader::parse(&bytes).unwrap();
-                assert_eq!(h.sequence, s);
+                assert_eq!(h.sequence, seq.wrapping_sub(1));
                 sent.push((n, h, bytes.len() - 12));
             }
         }
@@ -2794,7 +2648,7 @@ mod tone_tx_tests {
             audio_end: None,
         };
         let mut decoder = create_decoder(codec).unwrap();
-        let (seq, ts) = (AtomicU16::new(1), AtomicU32::new(0));
+        let (mut seq, ts) = (1_u16, AtomicU32::new(0));
         let stride = codec.rtp_ticks_per_packet();
         let mut rms = Vec::with_capacity(FRAMES);
         for n in 0..FRAMES {
@@ -2808,7 +2662,8 @@ mod tone_tx_tests {
             let mut pcm = vec![0i16; codec.pcm_samples_per_packet()];
             outgoing.mix_into(&mut pcm);
             let mut decoded = Vec::new();
-            for (_, bytes) in tx.packets(&pcm, &seq, &ts, stride, codec.payload_type(), 42) {
+            for mut bytes in tx.packets(&pcm, &ts, stride, codec.payload_type(), 42) {
+                sender::number(&mut bytes, &mut seq);
                 let protected = tx_srtp.protect_rtp(&bytes).expect("protect");
                 let plain = rx_srtp.unprotect_rtp(&protected).expect("unprotect");
                 let header = RtpHeader::parse(&plain).expect("header");
@@ -2866,14 +2721,14 @@ mod tone_tx_tests {
                 scratch: Vec::new(),
                 audio_end: None,
             };
-            let (seq, ts) = (AtomicU16::new(1), AtomicU32::new(0));
+            let ts = AtomicU32::new(0);
             let mut count = 0;
             for _ in 0..10 {
                 let mut silence = vec![0i16; 160];
                 if let Some(tone) = tone.as_deref_mut() {
                     tone.mix_into(&mut silence);
                 }
-                count += tx.packets(&silence, &seq, &ts, 160, 18, 42).len();
+                count += tx.packets(&silence, &ts, 160, 18, 42).count();
             }
             count
         };
