@@ -623,3 +623,132 @@ mod fuzz {
         }
     }
 }
+
+#[test]
+fn reused_srtp_slots_never_repeat_old_dtmf_or_authentication_tags() {
+    use rtp_engine::{rtp::RtpView, stream::DatagramBatch};
+    let mut config = StreamConfig::new(CodecType::Pcma, PEER);
+    config.dtmf_packets = 2;
+    let (sender, mut receiver) = srtp_pairs();
+    let mut stream = StreamCore::new(config, Some(sender)).unwrap();
+    let mut batch = DatagramBatch::default();
+    let mut pointer = None;
+    let mut previous = None;
+    for n in 0..16 {
+        if n % 4 == 1 {
+            stream.queue_dtmf('8').unwrap();
+        }
+        let out = stream.packetize_into(&[700; 160], &mut batch).unwrap();
+        assert_eq!(out.len(), if n % 4 == 2 { 3 } else { 1 });
+        assert_eq!(out[0].as_ptr(), *pointer.get_or_insert(out[0].as_ptr()));
+        for wire in out {
+            let data = receiver.inbound.unprotect_rtp_in_place(wire).unwrap();
+            let view = RtpView::parse(data).unwrap();
+            if let Some(seq) = previous {
+                assert_eq!(view.sequence, seq);
+            }
+            previous = Some(view.sequence.wrapping_add(1));
+            if matches!(n % 4, 1 | 2) {
+                assert_eq!(view.payload_type, 101);
+                assert_eq!(view.payload.len(), 4);
+                assert_eq!(view.payload[0], 8);
+            } else {
+                assert_eq!(view.payload_type, 8);
+                assert_eq!(view.payload.len(), 160);
+            }
+        }
+    }
+}
+
+#[test]
+fn reused_annex_b_suppression_matches_each_owned_packet() {
+    use rtp_engine::{rtp::RtpView, stream::DatagramBatch};
+    let mut cfg = StreamConfig::new(CodecType::G729, PEER);
+    cfg.dtx = true;
+    let mut a = StreamCore::new(cfg.clone(), None).unwrap();
+    let mut b = StreamCore::new(cfg, None).unwrap();
+    let mut batch = DatagramBatch::default();
+    let mut base = None;
+    let mut silent = 0;
+    for pcm in talk_pause_talk() {
+        let owned = a.packetize(&pcm).unwrap();
+        let out = b.packetize_into(&pcm, &mut batch).unwrap();
+        assert_eq!(owned.len(), out.len());
+        if out.is_empty() {
+            silent += 1;
+        }
+        for (x, y) in owned.iter().zip(out) {
+            let (x, y) = (RtpView::parse(x).unwrap(), RtpView::parse(y).unwrap());
+            let diff = (
+                x.sequence.wrapping_sub(y.sequence),
+                x.timestamp.wrapping_sub(y.timestamp),
+            );
+            assert_eq!(diff, *base.get_or_insert(diff));
+            assert_eq!((x.marker, x.payload), (y.marker, y.payload));
+        }
+    }
+    assert!(silent > 40);
+}
+
+#[cfg(feature = "opus")]
+#[test]
+fn opus_complexity_is_explicit_and_does_not_reset_the_clock() {
+    use rtp_engine::{codec::create_decoder, rtp::RtpView, stream::DatagramBatch};
+    let mut core = StreamCore::new(StreamConfig::new(CodecType::Opus, PEER), None).unwrap();
+    let mut decoder = create_decoder(CodecType::Opus).unwrap();
+    let mut batch = DatagramBatch::default();
+    let mut previous = None;
+    let mut samples = Vec::new();
+    for level in 0..=10 {
+        core.set_opus_complexity(level).unwrap();
+        assert!(core.set_opus_complexity(11).is_err());
+        let packets = core
+            .packetize_into(
+                &tone(960, 48000, 440., usize::from(level) * 960),
+                &mut batch,
+            )
+            .unwrap();
+        let view = RtpView::parse(&packets[0]).unwrap();
+        if let Some(t) = previous {
+            assert_eq!(view.timestamp, t);
+        }
+        previous = Some(view.timestamp.wrapping_add(960));
+        decoder.decode(view.payload, &mut samples);
+        assert_eq!(samples.len(), (usize::from(level) + 1) * 960);
+    }
+    let mut other = StreamCore::new(StreamConfig::new(CodecType::Pcmu, PEER), None).unwrap();
+    assert!(other.set_opus_complexity(5).is_err());
+}
+
+#[test]
+fn in_place_ingest_authenticates_before_decryption_and_counts_wire_bytes() {
+    let (a_keys, b_keys) = srtp_pairs();
+    let mut sender = a_keys.outbound;
+    let mut core = StreamCore::new(StreamConfig::new(CodecType::Pcmu, PEER), Some(b_keys)).unwrap();
+    let now = Instant::now();
+    let plain = rtp(0, 2, 320, 9, &[0x73; 160]);
+    let encrypted = sender.protect_rtp(&plain).unwrap();
+    let mut forged = encrypted.clone();
+    forged[14] ^= 0x12;
+    let unchanged = forged.clone();
+    assert_eq!(
+        core.ingest_in_place(&mut forged, ELSEWHERE, now),
+        Err(Dropped::Unauthenticated)
+    );
+    assert_eq!(forged, unchanged);
+    assert_eq!(core.stats().latched, None);
+
+    let mut received = encrypted.clone();
+    assert_eq!(core.ingest_in_place(&mut received, PEER, now), Ok(None));
+    assert_eq!(&received[..plain.len()], plain);
+    assert_eq!(core.stats().bytes_received, encrypted.len() as u64);
+    let mut replay = encrypted.clone();
+    assert_eq!(
+        core.ingest_in_place(&mut replay, PEER, now),
+        Err(Dropped::Replayed)
+    );
+    assert_eq!(replay, encrypted);
+    assert_eq!(core.stats().jitter.packets_received, 1);
+    assert_eq!(core.stats().dropped_replayed, 1);
+    assert_eq!(core.stats().dropped_unauthenticated, 1);
+}

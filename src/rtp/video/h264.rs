@@ -2,7 +2,8 @@ use super::receiver::Assembly;
 use super::{
     MAX_FRAME_BYTES, MAX_NALS, MAX_PACKETS, MAX_PAYLOAD, START, VideoError, check_pt, valid_nal,
 };
-use crate::rtp::RtpPacket;
+use super::{Output, VideoBatch};
+use crate::rtp::{RtpHeader, RtpPacket};
 
 /// A packetizer for one H.264 SSRC and negotiated packetization mode 1.
 /// Small units are sent directly. Large ones are fragmented with FU-A.
@@ -44,7 +45,34 @@ impl H264Packetizer {
         timestamp: u32,
         nals: &[&[u8]],
     ) -> Result<Vec<RtpPacket>, VideoError> {
-        if nals.is_empty() {
+        let mut batch = VideoBatch::default();
+        self.packetize_into(timestamp, nals, &mut batch)?;
+        Ok(batch.packets)
+    }
+
+    /// As [`Self::packetize`], borrowing the result from a reusable batch.
+    pub fn packetize_into<'a>(
+        &mut self,
+        timestamp: u32,
+        nals: &[&[u8]],
+        batch: &'a mut VideoBatch,
+    ) -> Result<&'a [RtpPacket], VideoError> {
+        batch.prepare();
+        let out = Output {
+            packets: &mut batch.packets,
+            retained: &mut batch.retained,
+        };
+        let count = self.write_units(timestamp, nals.iter().copied(), out)?;
+        Ok(&batch.packets[..count])
+    }
+
+    fn write_units<'a>(
+        &mut self,
+        timestamp: u32,
+        nals: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
+        mut out: Output<'_>,
+    ) -> Result<usize, VideoError> {
+        if nals.len() == 0 {
             return Err(VideoError::InvalidNal);
         }
         if nals.len() > MAX_NALS {
@@ -52,7 +80,7 @@ impl H264Packetizer {
         }
         let mut count = 0;
         let mut bytes = 0;
-        for &nal in nals {
+        for nal in nals.clone() {
             if nal.len() < 2 || !valid_nal(nal[0]) {
                 return Err(VideoError::InvalidNal);
             }
@@ -69,28 +97,24 @@ impl H264Packetizer {
                 return Err(VideoError::FrameTooLarge);
             }
         }
-        let mut packets = Vec::with_capacity(count);
-        let mut emit = |payload| {
-            let mut packet = RtpPacket::simple(
-                self.payload_type,
-                self.sequence,
-                timestamp,
-                self.ssrc,
-                payload,
-            );
-            packet.header.marker = packets.len() + 1 == count;
+        out.packets
+            .reserve_exact(count.saturating_sub(out.packets.len()));
+        let mut index = 0;
+        let mut emit = |prefix: &[u8], body: &[u8]| {
+            let mut header = RtpHeader::new(self.payload_type, self.sequence, timestamp, self.ssrc);
+            header.marker = index + 1 == count;
+            out.write(index, header, prefix, body);
+            index += 1;
             self.sequence = self.sequence.wrapping_add(1);
-            packets.push(packet);
         };
-        for &nal in nals {
+        for nal in nals {
             if nal.len() <= self.budget {
-                emit(nal.to_vec());
+                emit(&[], nal);
                 continue;
             }
             let fragments = nal[1..].chunks(self.budget - 2);
             let total = fragments.len();
             for (i, part) in fragments.enumerate() {
-                let mut payload = Vec::with_capacity(part.len() + 2);
                 let mut flags = nal[0] & 31;
                 if i == 0 {
                     flags |= 0x80;
@@ -98,12 +122,10 @@ impl H264Packetizer {
                 if i + 1 == total {
                     flags |= 0x40;
                 }
-                payload.extend_from_slice(&[(nal[0] & 0xe0) | 0x1c, flags]);
-                payload.extend_from_slice(part);
-                emit(payload);
+                emit(&[(nal[0] & 0xe0) | 0x1c, flags], part);
             }
         }
-        Ok(packets)
+        Ok(count)
     }
 
     /// Packetize one Annex B access unit with three- or four-byte start codes.
@@ -113,33 +135,62 @@ impl H264Packetizer {
         timestamp: u32,
         data: &[u8],
     ) -> Result<Vec<RtpPacket>, VideoError> {
+        let mut batch = VideoBatch::default();
+        self.packetize_annex_b_into(timestamp, data, &mut batch)?;
+        Ok(batch.packets)
+    }
+
+    /// As [`Self::packetize_annex_b`], retaining packet and NAL storage.
+    /// The input is needed only during this call.
+    pub fn packetize_annex_b_into<'a>(
+        &mut self,
+        timestamp: u32,
+        data: &[u8],
+        batch: &'a mut VideoBatch,
+    ) -> Result<&'a [RtpPacket], VideoError> {
         if data.len() > MAX_FRAME_BYTES {
             return Err(VideoError::FrameTooLarge);
         }
-        let mut nals = Vec::new();
-        let mut start = None;
-        let mut zeros = 0;
-        for (i, byte) in data.iter().copied().enumerate() {
-            match byte {
-                0 => zeros += 1,
-                1 if zeros >= 2 => {
-                    if let Some(from) = start {
-                        if nals.len() >= MAX_NALS {
-                            return Err(VideoError::FrameTooLarge);
-                        }
-                        nals.push(&data[from..i - zeros]);
-                    }
-                    start = Some(i + 1);
-                    zeros = 0;
-                }
-                _ if start.is_none() => return Err(VideoError::InvalidNal),
-                _ => zeros = 0,
-            }
+        batch.prepare();
+        let ranges = &mut batch.ranges;
+        ranges.clear();
+        let first = data
+            .iter()
+            .position(|&x| x != 0)
+            .ok_or(VideoError::InvalidNal)?;
+        if first < 2 || data[first] != 1 {
+            return Err(VideoError::InvalidNal);
         }
-        let from = start.ok_or(VideoError::InvalidNal)?;
-        nals.push(&data[from..data.len() - zeros]);
-        self.packetize(timestamp, &nals)
+        let mut from = first + 1;
+        // Skip arbitrary coded bytes in bulk. Only 00 00 01 ends a unit.
+        // An emulation prevention byte in 00 00 03 01 stays in the payload.
+        for i in memchr::memchr_iter(1, data).filter(|&i| i > first) {
+            if i < from + 2 || data[i - 2..i] != [0, 0] {
+                continue;
+            }
+            if ranges.len() >= MAX_NALS - 1 {
+                return Err(VideoError::FrameTooLarge);
+            }
+            ranges.push(unit_range(data, from, i - 2));
+            from = i + 1;
+        }
+        ranges.push(unit_range(data, from, data.len()));
+        let nals = ranges.iter().map(|range| &data[range.clone()]);
+        let out = Output {
+            packets: &mut batch.packets,
+            retained: &mut batch.retained,
+        };
+        let count = self.write_units(timestamp, nals, out)?;
+        Ok(&batch.packets[..count])
     }
+}
+
+// Zero bytes before a start code or the end of the access unit are padding.
+fn unit_range(data: &[u8], from: usize, mut end: usize) -> std::ops::Range<usize> {
+    while end > from && data[end - 1] == 0 {
+        end -= 1;
+    }
+    from..end
 }
 
 /// One complete access unit, ready for a decoder. Codec setup (SPS/PPS)

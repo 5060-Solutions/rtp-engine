@@ -76,24 +76,16 @@ fn saturate(x: i32) -> i32 {
 struct Band {
     /// Signal estimate.
     s: i32,
-    /// Pole section output.
-    sp: i32,
     /// Zero section output.
     sz: i32,
-    /// Reconstructed signal history.
-    r: [i32; 3],
-    /// Pole coefficients.
-    a: [i32; 3],
-    /// Updated pole coefficients.
-    ap: [i32; 3],
-    /// Partial reconstructed signal history.
-    p: [i32; 3],
-    /// Quantized difference history.
-    d: [i32; 7],
-    /// Zero coefficients.
-    b: [i32; 7],
-    /// Updated zero coefficients.
-    bp: [i32; 7],
+    /// Previous reconstructed signal, already doubled and saturated.
+    previous_r: i32,
+    /// Pole coefficients and previous partial reconstruction signs.
+    a: [i32; 2],
+    signs: [i32; 2],
+    /// Six previous differences and their zero coefficients.
+    d: [i16; 6],
+    b: [i16; 6],
     /// Log scale factor.
     nb: i32,
     /// Scale factor.
@@ -104,15 +96,12 @@ impl Band {
     fn new(det: i32) -> Self {
         Self {
             s: 0,
-            sp: 0,
             sz: 0,
-            r: [0; 3],
-            a: [0; 3],
-            ap: [0; 3],
-            p: [0; 3],
-            d: [0; 7],
-            b: [0; 7],
-            bp: [0; 7],
+            previous_r: 0,
+            a: [0; 2],
+            signs: [0; 2],
+            d: [0; 6],
+            b: [0; 6],
             nb: 0,
             det,
         }
@@ -134,63 +123,54 @@ impl Band {
 
     /// Block 4: reconstruct, update the predictor, and predict the next
     /// sample, from the quantized difference `d`.
+    #[inline]
     fn predict(&mut self, d: i32) {
         let sign = |x: i32| x >> 15;
 
         // RECONS and PARREC.
-        self.d[0] = d;
-        self.r[0] = saturate(self.s + d);
-        self.p[0] = saturate(self.sz + d);
+        let r = saturate(self.s + d);
+        let sg = sign(saturate(self.sz + d));
+        let same = sg == self.signs[0];
 
-        // UPPOL2.
-        let sg = [sign(self.p[0]), sign(self.p[1]), sign(self.p[2])];
-        let wd1 = saturate(self.a[1] << 2);
-        let wd2 = if sg[0] == sg[1] { -wd1 } else { wd1 }.min(32767);
-        let mut wd3 = (wd2 >> 7) + if sg[0] == sg[2] { 128 } else { -128 };
-        wd3 += (self.a[2] * 32512) >> 15;
-        self.ap[2] = wd3.clamp(-12288, 12288);
+        // UPPOL2 and UPPOL1 both use the previous pole coefficients.
+        let wd1 = saturate(self.a[0] << 2);
+        let wd2 = if same { -wd1 } else { wd1 }.min(32767);
+        let mut wd3 = (wd2 >> 7) + if sg == self.signs[1] { 128 } else { -128 };
+        wd3 += (self.a[1] * 32512) >> 15;
+        let a2 = wd3.clamp(-12288, 12288);
+        let limit = 15360 - a2;
+        let a1 = ((self.a[0] * 32640) >> 15) + if same { 192 } else { -192 };
+        let a1 = a1.clamp(-limit, limit);
+        self.a = [a1, a2];
+        self.signs = [sg, self.signs[0]];
 
-        // UPPOL1.
-        let wd1 = if sg[0] == sg[1] { 192 } else { -192 };
-        let wd2 = (self.a[1] * 32640) >> 15;
-        self.ap[1] = saturate(wd1 + wd2);
-        let limit = saturate(15360 - self.ap[2]);
-        self.ap[1] = self.ap[1].clamp(-limit, limit);
+        // FILTEP uses the new coefficients and two consecutive samples.
+        let doubled = saturate(r + r);
+        let sp = saturate(((a1 * doubled) >> 15) + ((a2 * self.previous_r) >> 15));
+        self.previous_r = doubled;
 
-        // UPZERO.
+        // UPZERO, DELAYA and FILTEZ. Update each tap against its old
+        // difference, then filter the shifted history with the new weight.
         let step = if d == 0 { 0 } else { 128 };
-        let sg0 = sign(d);
-        for i in 1..7 {
-            let wd2 = if sign(self.d[i]) == sg0 { step } else { -step };
-            let wd3 = (self.b[i] * 32640) >> 15;
-            self.bp[i] = saturate(wd2 + wd3);
-        }
-
-        // DELAYA.
-        for i in (1..7).rev() {
-            self.d[i] = self.d[i - 1];
-            self.b[i] = self.bp[i];
-        }
-        for i in (1..3).rev() {
-            self.r[i] = self.r[i - 1];
-            self.p[i] = self.p[i - 1];
-            self.a[i] = self.ap[i];
-        }
-
-        // FILTEP.
-        let wd1 = (self.a[1] * saturate(self.r[1] + self.r[1])) >> 15;
-        let wd2 = (self.a[2] * saturate(self.r[2] + self.r[2])) >> 15;
-        self.sp = saturate(wd1 + wd2);
-
-        // FILTEZ.
         let mut sz = 0;
-        for i in (1..7).rev() {
-            sz += (self.b[i] * saturate(self.d[i] + self.d[i])) >> 15;
+        // The largest Q15 inverse quantizer value is 20456, and det
+        // is at most 16384. Only products and sums need wider storage.
+        debug_assert!(i16::try_from(d).is_ok());
+        let mut input = d as i16;
+        for i in 0..6 {
+            let prior = self.d[i];
+            let delta = if (prior ^ (d as i16)) >= 0 {
+                step
+            } else {
+                -step
+            };
+            self.b[i] = (((i32::from(self.b[i]) * 32640) >> 15) as i16).saturating_add(delta);
+            self.d[i] = input;
+            sz += (i32::from(self.b[i]) * i32::from(input.saturating_add(input))) >> 15;
+            input = prior;
         }
         self.sz = saturate(sz);
-
-        // PREDIC.
-        self.s = saturate(self.sp + self.sz);
+        self.s = saturate(sp + self.sz);
     }
 }
 
@@ -203,7 +183,7 @@ const HIGH_SHIFT: i32 = 10;
 /// G.722 encoder: 16 kHz PCM in, one byte per two samples out.
 #[derive(Debug, Clone)]
 pub struct G722Encoder {
-    x: [i32; 24],
+    x: [i16; 24],
     low: Band,
     high: Band,
     /// An odd trailing sample held for the next call.
@@ -230,12 +210,12 @@ impl G722Encoder {
     fn encode_pair(&mut self, first: i16, second: i16) -> u8 {
         // Transmit QMF.
         self.x.copy_within(2.., 0);
-        self.x[22] = i32::from(first);
-        self.x[23] = i32::from(second);
+        self.x[22] = first;
+        self.x[23] = second;
         let (mut sum_odd, mut sum_even) = (0, 0);
         for i in 0..12 {
-            sum_odd += self.x[2 * i] * QMF[i];
-            sum_even += self.x[2 * i + 1] * QMF[11 - i];
+            sum_odd += i32::from(self.x[2 * i]) * QMF[i];
+            sum_even += i32::from(self.x[2 * i + 1]) * QMF[11 - i];
         }
         let xlow = (sum_even + sum_odd) >> 14;
         let xhigh = (sum_even - sum_odd) >> 14;
@@ -252,7 +232,6 @@ impl G722Encoder {
         let dlow = (self.low.det * QM4[ril]) >> 15;
         self.low
             .scale(WL[RL42[ril] as usize], LOW_MAX_NB, LOW_SHIFT);
-        self.low.predict(dlow);
 
         // High band: SUBTRA, QUANTH, INVQAH, LOGSCH, SCALEH, then predict.
         let eh = saturate(xhigh - self.high.s);
@@ -266,6 +245,7 @@ impl G722Encoder {
         let dhigh = (self.high.det * QM2[ihigh as usize]) >> 15;
         self.high
             .scale(WH[RH2[ihigh as usize] as usize], HIGH_MAX_NB, HIGH_SHIFT);
+        self.low.predict(dlow);
         self.high.predict(dhigh);
 
         ((ihigh << 6) | ilow) as u8
@@ -277,24 +257,17 @@ impl AudioEncoder for G722Encoder {
     /// paired with the first sample of the next call, so every input sample
     /// is consumed.
     fn encode(&mut self, pcm: &[i16], output: &mut Vec<u8>) -> usize {
-        let mut samples = pcm.iter().copied();
+        let mut samples = pcm.iter();
         if let Some(first) = self.pending.take() {
-            let Some(second) = samples.next() else {
+            let Some(&second) = samples.next() else {
                 self.pending = Some(first);
                 return 0;
             };
             output.push(self.encode_pair(first, second));
         }
-        loop {
-            match (samples.next(), samples.next()) {
-                (Some(first), Some(second)) => output.push(self.encode_pair(first, second)),
-                (Some(first), None) => {
-                    self.pending = Some(first);
-                    break;
-                }
-                _ => break,
-            }
-        }
+        let (pairs, tail) = samples.as_slice().as_chunks::<2>();
+        self.pending = tail.first().copied();
+        output.extend(pairs.iter().map(|&[a, b]| self.encode_pair(a, b)));
         pcm.len()
     }
 
@@ -310,7 +283,7 @@ impl AudioEncoder for G722Encoder {
 /// G.722 decoder: one byte in, two 16 kHz samples out.
 #[derive(Debug, Clone)]
 pub struct G722Decoder {
-    x: [i32; 24],
+    x: [i16; 24],
     low: Band,
     high: Band,
 }
@@ -343,23 +316,24 @@ impl G722Decoder {
         let dlow = (self.low.det * QM4[ril]) >> 15;
         self.low
             .scale(WL[RL42[ril] as usize], LOW_MAX_NB, LOW_SHIFT);
-        self.low.predict(dlow);
 
         // High band: INVQAH, RECONS, LIMIT, adapt.
         let dhigh = (self.high.det * QM2[ihigh as usize]) >> 15;
         let rhigh = (dhigh + self.high.s).clamp(-16384, 16383);
         self.high
             .scale(WH[RH2[ihigh as usize] as usize], HIGH_MAX_NB, HIGH_SHIFT);
+        self.low.predict(dlow);
         self.high.predict(dhigh);
 
         // Receive QMF.
         self.x.copy_within(2.., 0);
-        self.x[22] = rlow + rhigh;
-        self.x[23] = rlow - rhigh;
+        // The band signals are clamped to 14 magnitude bits above.
+        self.x[22] = (rlow + rhigh) as i16;
+        self.x[23] = (rlow - rhigh) as i16;
         let (mut out1, mut out2) = (0, 0);
         for i in 0..12 {
-            out2 += self.x[2 * i] * QMF[i];
-            out1 += self.x[2 * i + 1] * QMF[11 - i];
+            out2 += i32::from(self.x[2 * i]) * QMF[i];
+            out1 += i32::from(self.x[2 * i + 1]) * QMF[11 - i];
         }
         output.push(saturate(out1 >> 11) as i16);
         output.push(saturate(out2 >> 11) as i16);

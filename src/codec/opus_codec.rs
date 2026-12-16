@@ -35,18 +35,6 @@ const MAX_DECODED_SAMPLES: usize = 5760;
 /// Frame lengths libopus accepts at 48 kHz: 2.5, 5, 10, 20, 40 and 60 ms.
 const VALID_FRAME_LENGTHS: [usize; 6] = [120, 240, 480, 960, 1920, 2880];
 
-/// opusic-c passes 16-bit PCM as `u16`; the bits are libopus's `opus_int16`.
-/// Bit-for-bit copies, since this crate allows no `unsafe` to reinterpret.
-fn to_opus_pcm(pcm: &[i16]) -> Vec<u16> {
-    pcm.iter()
-        .map(|s| u16::from_ne_bytes(s.to_ne_bytes()))
-        .collect()
-}
-
-fn from_opus_pcm(pcm: &[u16]) -> impl Iterator<Item = i16> + '_ {
-    pcm.iter().map(|s| i16::from_ne_bytes(s.to_ne_bytes()))
-}
-
 /// Opus encoder: 48 kHz mono in, Opus packets out.
 pub struct OpusEncoder {
     encoder: opusic_c::Encoder,
@@ -101,7 +89,9 @@ impl AudioEncoder for OpusEncoder {
         let mut encoded = [0u8; 4000];
         match self
             .encoder
-            .encode_to_slice(&to_opus_pcm(pcm), &mut encoded)
+            // opusic-c represents opus_int16 as u16. Signed and unsigned
+            // words have the same layout. Borrow the original PCM storage.
+            .encode_to_slice(bytemuck::cast_slice(pcm), &mut encoded)
         {
             Ok(len) => {
                 output.extend_from_slice(&encoded[..len]);
@@ -112,6 +102,15 @@ impl AudioEncoder for OpusEncoder {
                 0
             }
         }
+    }
+
+    fn set_opus_complexity(&mut self, level: u8) -> Result<()> {
+        if level > 10 {
+            return Err(Error::invalid_parameter("Opus complexity must be 0..=10"));
+        }
+        self.encoder
+            .set_complexity(level)
+            .map_err(|e| Error::codec(format!("Opus complexity: {e:?}")))
     }
 
     fn payload_type(&self) -> u8 {
@@ -154,17 +153,19 @@ impl OpusDecoder {
     /// packet *after* the lost one and libopus decodes the redundant copy of
     /// the lost frame that it carries, falling back to PLC if there is none.
     fn run(&mut self, packet: Option<&[u8]>, frame: usize, fec: bool, output: &mut Vec<i16>) {
-        let mut decoded = [0u16; MAX_DECODED_SAMPLES];
+        let start = output.len();
         let frame = frame.min(MAX_DECODED_SAMPLES);
         // An empty packet is a lost one to libopus: it conceals `frame` samples.
         let packet = packet.unwrap_or(&[]);
 
-        match self
-            .decoder
-            .decode_to_slice(packet, &mut decoded[..frame], fec)
-        {
-            Ok(samples) => output.extend(from_opus_pcm(&decoded[..samples])),
-            Err(e) => log::error!("Opus decode error: {:?}", e),
+        output.resize(start + frame, 0);
+        let storage = bytemuck::cast_slice_mut(&mut output[start..]);
+        match self.decoder.decode_to_slice(packet, storage, fec) {
+            Ok(samples) => output.truncate(start + samples),
+            Err(e) => {
+                output.truncate(start);
+                log::error!("Opus decode error: {:?}", e);
+            }
         }
     }
 }
@@ -174,7 +175,14 @@ impl AudioDecoder for OpusDecoder {
         if encoded.is_empty() {
             return;
         }
-        self.run(Some(encoded), MAX_DECODED_SAMPLES, false, output);
+        // Size normal packets to their actual duration. For FEC and PLC
+        // the caller supplies the duration of the missing frame instead.
+        match self.decoder.get_nb_samples(encoded) {
+            Ok(samples) if samples > 0 && samples <= MAX_DECODED_SAMPLES => {
+                self.run(Some(encoded), samples, false, output);
+            }
+            _ => log::error!("Invalid Opus packet duration"),
+        }
     }
 
     /// Fill in a lost packet: from the FEC data in the next packet when it

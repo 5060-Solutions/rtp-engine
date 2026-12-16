@@ -1,0 +1,28 @@
+[package]
+name = "codec-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "codec-probe"
+path = "probe.rs"
+
+[features]
+baseline = ["dep:published"]
+current = ["dep:checkout"]
+reuse = ["current"]
+count = ["dep:stats_alloc"]
+
+[dependencies]
+published = { package = "rtp-engine", version = "=0.2.1", default-features = false, features = ["stream", "opus", "video"], optional = true }
+checkout = { package = "rtp-engine", path = "../..", default-features = false, features = ["stream", "opus", "video"], optional = true }
+stats_alloc = { version = "0.1.10", optional = true }
+
+[profile.release]
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"

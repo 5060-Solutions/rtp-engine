@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="550" viewBox="0 0 1120 550" role="img" aria-labelledby="title desc">
+  <title id="title">Time per audio frame or encoded picture</title>
+  <desc id="desc">Median time before and after packet buffer reuse. Each pair has an independent scale starting at zero. Values are also listed in the table below.</desc>
+  <rect width="1120" height="550" rx="22" fill="#0E1422"/>
+  <g font-family="system-ui,sans-serif" fill="#F4F5F2">
+    <text x="44" y="55" font-size="30" font-weight="650">One frame at a time</text>
+    <text x="1075" y="55" text-anchor="end" font-size="21" fill="#BDD1E6">Linux ARM64 · median of 93 batches</text>
+    <circle cx="52" cy="98" r="8" fill="#0EA5E9"/>
+    <text x="72" y="105" font-size="22">0.2.2 · reuse</text>
+    <circle cx="280" cy="98" r="8" fill="#8BDCCF"/>
+    <text x="300" y="105" font-size="22">0.2.1 · owned</text>
+    <text x="1075" y="105" text-anchor="end" font-size="20" fill="#BDD1E6">Separate scale per pair · shorter is faster</text>
+    <path d="M44 133H1076 M44 315H1076" stroke="#36516a"/>
+    <text x="44" y="178" font-size="24" font-weight="600">G.711 μ-law</text>
+    <rect x="44" y="206" width="112.198" height="18" rx="5" fill="#0EA5E9"/>
+    <text x="232" y="222" font-family="monospace" font-size="20" fill="#0EA5E9">41.60 ns</text>
+    <rect x="44" y="248" width="172.000" height="18" rx="5" fill="#8BDCCF"/>
+    <text x="232" y="264" font-family="monospace" font-size="20" fill="#8BDCCF">63.78 ns</text>
+    <text x="398" y="178" font-size="24" font-weight="600">G.722</text>
+    <rect x="398" y="206" width="115.084" height="18" rx="5" fill="#0EA5E9"/>
+    <text x="586" y="222" font-family="monospace" font-size="20" fill="#0EA5E9">9.60 µs</text>
+    <rect x="398" y="248" width="172.000" height="18" rx="5" fill="#8BDCCF"/>
+    <text x="586" y="264" font-family="monospace" font-size="20" fill="#8BDCCF">14.34 µs</text>
+    <text x="752" y="178" font-size="24" font-weight="600">G.729</text>
+    <rect x="752" y="206" width="165.698" height="18" rx="5" fill="#0EA5E9"/>
+    <text x="940" y="222" font-family="monospace" font-size="20" fill="#0EA5E9">49.44 µs</text>
+    <rect x="752" y="248" width="172.000" height="18" rx="5" fill="#8BDCCF"/>
+    <text x="940" y="264" font-family="monospace" font-size="20" fill="#8BDCCF">51.32 µs</text>
+    <text x="44" y="358" font-size="24" font-weight="600">Opus</text>
+    <rect x="44" y="386" width="170.489" height="18" rx="5" fill="#0EA5E9"/>
+    <text x="232" y="402" font-family="monospace" font-size="20" fill="#0EA5E9">153.46 µs</text>
+    <rect x="44" y="428" width="172.000" height="18" rx="5" fill="#8BDCCF"/>
+    <text x="232" y="444" font-family="monospace" font-size="20" fill="#8BDCCF">154.82 µs</text>
+    <text x="398" y="358" font-size="24" font-weight="600">H.264</text>
+    <rect x="398" y="386" width="21.152" height="18" rx="5" fill="#0EA5E9"/>
+    <text x="586" y="402" font-family="monospace" font-size="20" fill="#0EA5E9">391.90 ns</text>
+    <rect x="398" y="428" width="172.000" height="18" rx="5" fill="#8BDCCF"/>
+    <text x="586" y="444" font-family="monospace" font-size="20" fill="#8BDCCF">3.19 µs</text>
+    <text x="752" y="358" font-size="24" font-weight="600">VP8</text>
+    <rect x="752" y="386" width="141.242" height="18" rx="5" fill="#0EA5E9"/>
+    <text x="940" y="402" font-family="monospace" font-size="20" fill="#0EA5E9">214.73 ns</text>
+    <rect x="752" y="428" width="172.000" height="18" rx="5" fill="#8BDCCF"/>
+    <text x="940" y="444" font-family="monospace" font-size="20" fill="#8BDCCF">261.49 ns</text>
+    <text x="44" y="515" font-size="20" fill="#BDD1E6">Audio includes encoding and decoding. Video starts with a compressed picture.</text>
+  </g>
+</svg>

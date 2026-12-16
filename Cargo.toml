@@ -1,6 +1,6 @@
 [package]
 name = "rtp-engine"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.89"
 authors = ["5060 Solutions <josh@5060solutions.com>"]
@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/5060-Solutions/rtp-engine"
 documentation = "https://docs.rs/rtp-engine"
 readme = "README.md"
-exclude = ["/benchmarks/", "/scripts/measure-size.sh", "/scripts/measure-performance.sh"]
+exclude = ["/benchmarks/", "/scripts/measure-size.sh", "/scripts/measure-performance.sh", "/scripts/measure-codecs.sh"]
 keywords = ["rtp", "rtcp", "voip", "audio", "srtp"]
 categories = ["multimedia::audio", "multimedia::video", "network-programming"]
 
@@ -87,7 +87,7 @@ used_underscore_binding = "allow"
 [features]
 default = ["g711", "opus", "srtp", "device"]
 g711 = []
-opus = ["dep:opusic-c"]
+opus = ["dep:opusic-c", "dep:bytemuck"]
 srtp = ["dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:subtle", "dep:base64"]
 device = ["dep:cpal"]
 # Acoustic echo cancellation and noise suppression for desktop capture.
@@ -102,7 +102,7 @@ audio-proc = ["dep:webrtc-audio-processing"]
 # device and no threads. For servers carrying many calls.
 stream = ["srtp"]
 # H.264 and VP8 payloads and RTCP feedback. No camera or native codec dependency.
-video = []
+video = ["dep:memchr"]
 
 [dependencies]
 # Core
@@ -111,6 +111,7 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 
 # RTP/RTCP
+memchr = { version = "2.8", optional = true }
 rand = "0.10"
 
 # Audio device (optional)
@@ -129,6 +130,7 @@ chrono = "0.4"
 
 # Opus codec (optional)
 # libopus 1.6, built from source on every platform (see codec/opus_codec.rs).
+bytemuck = { version = "1", optional = true }
 opusic-c = { version = "1.6.1", optional = true }
 
 # SRTP (optional)

@@ -1,7 +1,8 @@
 //! VP8 payload format for RTP, RFC 7741 sections 4.2 and 4.3.
 
 use super::{MAX_FRAME_BYTES, MAX_PACKETS, MAX_PAYLOAD, VideoError, check_pt, receiver::Assembly};
-use crate::rtp::RtpPacket;
+use super::{Output, VideoBatch};
+use crate::rtp::{RtpHeader, RtpPacket};
 
 // X and I, followed by the long form of the picture identifier.
 const DESCRIPTOR_LEN: usize = 4;
@@ -66,31 +67,41 @@ impl Vp8Packetizer {
         timestamp: u32,
         frame: &[u8],
     ) -> Result<Vec<RtpPacket>, VideoError> {
+        let mut batch = VideoBatch::default();
+        self.packetize_into(timestamp, frame, &mut batch)?;
+        Ok(batch.packets)
+    }
+
+    /// As [`Self::packetize`], borrowing the packets from a reusable batch.
+    pub fn packetize_into<'a>(
+        &mut self,
+        timestamp: u32,
+        frame: &[u8],
+        batch: &'a mut VideoBatch,
+    ) -> Result<&'a [RtpPacket], VideoError> {
         let count = frame.len().div_ceil(self.capacity);
         if frame.len() > MAX_FRAME_BYTES || count > MAX_PACKETS {
             return Err(VideoError::FrameTooLarge);
         }
         inspect_frame(frame).ok_or(VideoError::InvalidVp8)?;
         let id = (self.picture_id | 0x8000).to_be_bytes();
-        let mut packets = Vec::with_capacity(count);
+        batch.prepare();
+        let mut out = Output {
+            packets: &mut batch.packets,
+            retained: &mut batch.retained,
+        };
+        out.packets
+            .reserve_exact(count.saturating_sub(out.packets.len()));
         for (i, chunk) in frame.chunks(self.capacity).enumerate() {
-            let mut payload = Vec::with_capacity(DESCRIPTOR_LEN + chunk.len());
             // Extended control, start of partition only on the first packet.
-            payload.extend_from_slice(&[if i == 0 { 0x90 } else { 0x80 }, 0x80, id[0], id[1]]);
-            payload.extend_from_slice(chunk);
-            let mut packet = RtpPacket::simple(
-                self.payload_type,
-                self.sequence,
-                timestamp,
-                self.ssrc,
-                payload,
-            );
-            packet.header.marker = i + 1 == count;
-            packets.push(packet);
+            let descriptor = [if i == 0 { 0x90 } else { 0x80 }, 0x80, id[0], id[1]];
+            let mut header = RtpHeader::new(self.payload_type, self.sequence, timestamp, self.ssrc);
+            header.marker = i + 1 == count;
+            out.write(i, header, &descriptor, chunk);
             self.sequence = self.sequence.wrapping_add(1);
         }
         self.picture_id = (self.picture_id + 1) & PICTURE_MASK;
-        Ok(packets)
+        Ok(&batch.packets[..count])
     }
 }
 

@@ -152,6 +152,44 @@ impl G729Encoder {
             inner: Box::new(encoder::Encoder::new(true)),
         }
     }
+
+    /// RFC 3551. A SID must finish a packet. A suppressed frame splits
+    /// talkspurts, so the next packet begins at its own timestamp.
+    fn fill_packets(
+        &mut self,
+        pcm: &[i16],
+        storage: &mut Vec<EncodedPacket>,
+        mut used: usize,
+    ) -> usize {
+        let mut open = false;
+        for (k, frame) in pcm.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
+            let encoded = self.inner.encode_frame(frame);
+            if encoded == Encoded::NotSent {
+                open = false;
+                continue;
+            }
+            if !open {
+                EncodedPacket::slot(storage, used, (k * FRAME_SAMPLES) as u32)
+                    .payload
+                    .reserve(2 * FRAME_BYTES);
+                used += 1;
+            }
+            let packet = &mut storage[used - 1];
+            packet.duration += FRAME_SAMPLES as u32;
+            match encoded {
+                Encoded::Speech(prm) => {
+                    pack(&prm, &mut packet.payload);
+                    open = true;
+                }
+                Encoded::Sid(prm) => {
+                    pack_sid(prm, &mut packet.payload);
+                    open = false;
+                }
+                Encoded::NotSent => unreachable!("handled above"),
+            }
+        }
+        used
+    }
 }
 
 impl Default for G729Encoder {
@@ -177,34 +215,17 @@ impl AudioEncoder for G729Encoder {
         consumed
     }
 
-    /// RFC 3551 packetization for DTX: speech frames share a packet, a SID
-    /// frame ends one (it must be last), and an untransmitted frame splits
-    /// the audio, so the packet after it starts at its own timestamp.
     fn encode_packets(&mut self, pcm: &[i16], packets: &mut Vec<EncodedPacket>) {
-        let mut open: Option<EncodedPacket> = None;
-        for (k, frame) in pcm.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
-            let offset = (k * FRAME_SAMPLES) as u32;
-            let encoded = self.inner.encode_frame(frame);
-            if encoded == Encoded::NotSent {
-                packets.extend(open.take());
-                continue;
-            }
-            let packet = open.get_or_insert_with(|| EncodedPacket {
-                offset,
-                duration: 0,
-                payload: Vec::new(),
-            });
-            packet.duration += FRAME_SAMPLES as u32;
-            match encoded {
-                Encoded::Speech(prm) => pack(&prm, &mut packet.payload),
-                Encoded::Sid(prm) => {
-                    pack_sid(prm, &mut packet.payload);
-                    packets.extend(open.take());
-                }
-                Encoded::NotSent => unreachable!("handled above"),
-            }
-        }
-        packets.extend(open);
+        self.fill_packets(pcm, packets, packets.len());
+    }
+
+    fn encode_packets_into<'a>(
+        &mut self,
+        pcm: &[i16],
+        storage: &'a mut Vec<EncodedPacket>,
+    ) -> &'a [EncodedPacket] {
+        let count = self.fill_packets(pcm, storage, 0);
+        &storage[..count]
     }
 
     fn set_dtx(&mut self, enabled: bool) -> bool {

@@ -205,14 +205,21 @@ impl RtpHeader {
 
     #[inline]
     pub(crate) fn packet_with_tailroom(&self, payload: &[u8], extra: usize) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.header_length() + payload.len() + extra);
+        let mut bytes = Vec::new();
+        self.replace_packet(payload, extra, &mut bytes);
+        bytes
+    }
+
+    #[inline]
+    pub(crate) fn replace_packet(&self, payload: &[u8], extra: usize, bytes: &mut Vec<u8>) {
+        bytes.clear();
+        bytes.reserve(self.header_length() + payload.len() + extra);
         bytes.extend_from_slice(&self.fixed_bytes());
         if !self.csrc.is_empty() || self.extension_data.is_some() {
             bytes.resize(self.header_length(), 0);
             self.write_optional_fields(&mut bytes[12..]);
         }
         bytes.extend_from_slice(payload);
-        bytes
     }
 
     /// Write one datagram into caller-owned memory without allocating.

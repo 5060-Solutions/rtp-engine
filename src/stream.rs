@@ -242,11 +242,44 @@ fn dtmf_digit(event: u8) -> Option<char> {
     }
 }
 
+/// Reusable storage for one audio frame, including split talkspurts and
+/// repeated end-of-digit packets. Keep one batch per sending stream.
+#[derive(Default)]
+pub struct DatagramBatch {
+    slots: Vec<Vec<u8>>,
+    used: usize,
+}
+
+impl DatagramBatch {
+    fn next(&mut self) -> &mut Vec<u8> {
+        if self.used == self.slots.len() {
+            self.slots.push(Vec::new());
+        }
+        self.used += 1;
+        &mut self.slots[self.used - 1]
+    }
+}
+
+enum Datagram<'a> {
+    Shared(&'a [u8]),
+    Exclusive(&'a mut [u8]),
+}
+
+impl Datagram<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Exclusive(bytes) => bytes,
+        }
+    }
+}
+
 /// The packet handling of one stream, without I/O or a clock of its own.
 pub struct StreamCore {
     config: StreamConfig,
     srtp: Option<SrtpPair>,
     encoder: Box<dyn AudioEncoder>,
+    encoded: Vec<crate::codec::EncodedPacket>,
     decoder: Box<dyn AudioDecoder>,
     jitter: JitterBuffer,
     stats: StreamStats,
@@ -295,6 +328,7 @@ impl StreamCore {
             max_packets: config.max_packets,
         });
         Ok(Self {
+            encoded: Vec::new(),
             encoder: create_encoder_with_dtx(config.codec, config.dtx)?,
             decoder: create_decoder(config.codec)?,
             jitter,
@@ -349,6 +383,28 @@ impl StreamCore {
         from: SocketAddr,
         now: Instant,
     ) -> std::result::Result<Option<DtmfEvent>, Dropped> {
+        self.receive(Datagram::Shared(datagram), from, now)
+    }
+
+    /// Like [`Self::ingest`], with exclusive access to the socket buffer.
+    /// An SRTP stream decrypts authenticated packets in that buffer, even
+    /// if a later payload check rejects the packet. Treat the buffer as
+    /// plaintext after this call. The jitter buffer owns its queued payload.
+    pub fn ingest_in_place(
+        &mut self,
+        datagram: &mut [u8],
+        from: SocketAddr,
+        now: Instant,
+    ) -> std::result::Result<Option<DtmfEvent>, Dropped> {
+        self.receive(Datagram::Exclusive(datagram), from, now)
+    }
+
+    fn receive(
+        &mut self,
+        datagram: Datagram<'_>,
+        from: SocketAddr,
+        now: Instant,
+    ) -> std::result::Result<Option<DtmfEvent>, Dropped> {
         self.started.get_or_insert(now);
         let result = self.admit(datagram, from, now);
         match result {
@@ -364,11 +420,13 @@ impl StreamCore {
 
     fn admit(
         &mut self,
-        datagram: &[u8],
+        wire: Datagram<'_>,
         from: SocketAddr,
         now: Instant,
     ) -> std::result::Result<Option<DtmfEvent>, Dropped> {
-        if datagram.len() < 12 || datagram[0] >> 6 != 2 {
+        let datagram = wire.bytes();
+        let received = datagram.len();
+        if received < 12 || datagram[0] >> 6 != 2 {
             return Err(Dropped::Malformed);
         }
         // RTCP multiplexed on the RTP port (RFC 5761): packet types 200-204
@@ -385,15 +443,21 @@ impl StreamCore {
         }
 
         let clear;
-        let packet = match self.srtp.as_mut() {
-            Some(srtp) => {
-                clear = srtp.inbound.unprotect_rtp(datagram).map_err(|e| match e {
-                    Error::SrtpReplay => Dropped::Replayed,
-                    _ => Dropped::Unauthenticated,
-                })?;
+        let map_error = |e| match e {
+            Error::SrtpReplay => Dropped::Replayed,
+            _ => Dropped::Unauthenticated,
+        };
+        let packet = match (self.srtp.as_mut(), wire) {
+            (Some(srtp), Datagram::Exclusive(bytes)) => srtp
+                .inbound
+                .unprotect_rtp_in_place(bytes)
+                .map_err(map_error)?,
+            (Some(srtp), Datagram::Shared(bytes)) => {
+                clear = srtp.inbound.unprotect_rtp(bytes).map_err(map_error)?;
                 clear.as_slice()
             }
-            None => datagram,
+            (None, Datagram::Shared(bytes)) => bytes,
+            (None, Datagram::Exclusive(bytes)) => &*bytes,
         };
 
         let header = crate::rtp::RtpView::parse(packet).ok_or(Dropped::Malformed)?;
@@ -424,7 +488,7 @@ impl StreamCore {
         self.remote_ssrc = Some(header.ssrc);
         self.last_packet = Some(now);
         self.stats.packets_received += 1;
-        self.stats.bytes_received += datagram.len() as u64;
+        self.stats.bytes_received += received as u64;
 
         if is_dtmf {
             // One press is one event timestamp; its updates and the three
@@ -507,12 +571,46 @@ impl StreamCore {
         Ok(())
     }
 
+    /// Set libopus encoding complexity for the next frame. Lower levels
+    /// may trade quality for CPU time. The negotiated clock and bitrate,
+    /// FEC configuration and encoder history are preserved. This returns
+    /// an error for levels above 10 or a stream using a different codec.
+    #[cfg(feature = "opus")]
+    pub fn set_opus_complexity(&mut self, level: u8) -> Result<()> {
+        self.encoder.set_opus_complexity(level)
+    }
+
     /// Build the datagrams for the next 20 ms: the audio `pcm` encoded, or,
     /// while a digit is being sent, its telephone-event packet instead (the
     /// last one three times, RFC 4733 §2.5.1.4). `pcm` must be exactly one
     /// packet's worth at the codec's rate. With [`StreamConfig::dtx`] a
     /// silent frame may produce no datagram, and a talkspurt boundary two.
     pub fn packetize(&mut self, pcm: &[i16]) -> Result<Vec<Vec<u8>>> {
+        let mut batch = DatagramBatch::default();
+        self.packetize_into(pcm, &mut batch)?;
+        Ok(batch.slots)
+    }
+
+    /// As [`Self::packetize`], reusing the output buffers from the previous
+    /// frame. Send only the returned slice. It can be empty during silence.
+    ///
+    /// ```
+    /// use rtp_engine::{codec::CodecType, stream::{DatagramBatch, StreamConfig, StreamCore}};
+    /// let cfg = StreamConfig::new(CodecType::Pcmu, "127.0.0.1:9000".parse()?);
+    /// let mut tx = StreamCore::new(cfg, None)?;
+    /// let mut batch = DatagramBatch::default();
+    /// for samples in [[0; 160], [42; 160]] {
+    ///     for datagram in tx.packetize_into(&samples, &mut batch)? {
+    ///         assert_eq!(datagram.len(), 172);
+    ///     }
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn packetize_into<'a>(
+        &mut self,
+        pcm: &[i16],
+        batch: &'a mut DatagramBatch,
+    ) -> Result<&'a mut [Vec<u8>]> {
         let samples = self.config.codec.pcm_samples_per_packet();
         if pcm.len() != samples {
             return Err(Error::invalid_parameter(format!(
@@ -522,7 +620,7 @@ impl StreamCore {
             )));
         }
         let ticks = self.config.codec.rtp_ticks_per_packet();
-        let mut datagrams = Vec::new();
+        batch.used = 0;
 
         if self.dtmf_sending.is_none()
             && let Some(event) = self.dtmf.pop_front()
@@ -534,6 +632,22 @@ impl StreamCore {
             });
         }
 
+        let mut finish = |header: RtpHeader, payload: &[u8]| -> Result<()> {
+            let wire = batch.next();
+            let extra = if self.srtp.is_some() {
+                crate::srtp::AUTH_TAG_LEN
+            } else {
+                0
+            };
+            header.replace_packet(payload, extra, wire);
+            if let Some(srtp) = self.srtp.as_mut() {
+                srtp.outbound.protect_rtp_in_place(wire)?;
+            }
+            self.stats.packets_sent += 1;
+            self.stats.bytes_sent += wire.len() as u64;
+            Ok(())
+        };
+
         if let (Some(mut send), Some(pt)) = (self.dtmf_sending, self.config.dtmf_payload_type) {
             send.sent += 1;
             let per_packet = self.config.dtmf_clock_rate * CodecType::PACKET_DURATION_MS / 1000;
@@ -544,14 +658,15 @@ impl StreamCore {
             } else {
                 DTMF_VOLUME
             };
-            let mut payload = vec![send.event, flags];
-            payload.extend_from_slice(&duration.to_be_bytes());
+            let [hi, lo] = duration.to_be_bytes();
+            let payload = [send.event, flags, hi, lo];
             for _ in 0..if end { 3 } else { 1 } {
                 let mut header = RtpHeader::new(pt, self.seq, send.timestamp, self.ssrc);
                 if send.sent == 1 {
                     header = header.with_marker();
                 }
-                datagrams.push(self.finish(header, &payload)?);
+                self.seq = self.seq.wrapping_add(1);
+                finish(header, &payload)?;
             }
             self.dtmf_sending = (!end).then_some(send);
             // Audio after the digit starts a new talkspurt.
@@ -559,8 +674,7 @@ impl StreamCore {
         } else {
             // Usually one packet. With DTX: none in silence, or the audio
             // split where the codec's packet format needs it.
-            let mut packets = Vec::with_capacity(1);
-            self.encoder.encode_packets(pcm, &mut packets);
+            let packets = self.encoder.encode_packets_into(pcm, &mut self.encoded);
             for packet in packets {
                 let ts = self.timestamp.wrapping_add(packet.offset);
                 let mut header = RtpHeader::new(self.config.payload_type, self.seq, ts, self.ssrc);
@@ -569,12 +683,13 @@ impl StreamCore {
                     header = header.with_marker();
                     self.marker = false;
                 }
-                datagrams.push(self.finish(header, &packet.payload)?);
+                self.seq = self.seq.wrapping_add(1);
+                finish(header, &packet.payload)?;
                 self.audio_end = Some(ts.wrapping_add(packet.duration));
             }
         }
         self.timestamp = self.timestamp.wrapping_add(ticks);
-        Ok(datagrams)
+        Ok(&mut batch.slots[..batch.used])
     }
 
     /// The current audio timestamp on the telephone-event clock.
@@ -586,21 +701,6 @@ impl StreamCore {
         } else {
             (u64::from(self.timestamp) * u64::from(event) / u64::from(audio)) as u32
         }
-    }
-
-    /// Serialize, protect and count one packet, advancing the sequence.
-    fn finish(&mut self, header: RtpHeader, payload: &[u8]) -> Result<Vec<u8>> {
-        self.seq = self.seq.wrapping_add(1);
-        let packet = if let Some(srtp) = self.srtp.as_mut() {
-            let mut wire = header.packet_with_tailroom(payload, crate::srtp::AUTH_TAG_LEN);
-            srtp.outbound.protect_rtp_in_place(&mut wire)?;
-            wire
-        } else {
-            header.packet_bytes(payload)
-        };
-        self.stats.packets_sent += 1;
-        self.stats.bytes_sent += packet.len() as u64;
-        Ok(packet)
     }
 
     /// An RTCP sender report for the stream so far, SRTCP-protected when
@@ -640,6 +740,7 @@ pub struct MediaStream {
     socket: UdpSocket,
     rtcp: Option<UdpSocket>,
     core: StreamCore,
+    outgoing: DatagramBatch,
     ticker: tokio::time::Interval,
     pending: VecDeque<StreamEvent>,
     buf: Vec<u8>,
@@ -665,6 +766,7 @@ impl MediaStream {
         Ok(Self {
             socket,
             rtcp: None,
+            outgoing: DatagramBatch::default(),
             core: StreamCore::new(config, srtp)?,
             ticker,
             pending: VecDeque::new(),
@@ -697,7 +799,7 @@ impl MediaStream {
                 received = self.socket.recv_from(&mut self.buf) => match received {
                     Ok((len, from)) => {
                         let now = tokio::time::Instant::now().into_std();
-                        if let Ok(Some(digit)) = self.core.ingest(&self.buf[..len], from, now) {
+                        if let Ok(Some(digit)) = self.core.ingest_in_place(&mut self.buf[..len], from, now) {
                             return Ok(StreamEvent::Dtmf(digit));
                         }
                     }
@@ -716,8 +818,8 @@ impl MediaStream {
     /// a queued digit in its place.
     pub async fn send_frame(&mut self, pcm: &[i16]) -> Result<()> {
         let destination = self.core.destination();
-        for datagram in self.core.packetize(pcm)? {
-            self.socket.send_to(&datagram, destination).await?;
+        for datagram in self.core.packetize_into(pcm, &mut self.outgoing)? {
+            self.socket.send_to(datagram, destination).await?;
         }
         Ok(())
     }

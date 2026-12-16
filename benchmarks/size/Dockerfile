@@ -33,6 +33,18 @@ COPY benchmarks/throughput/rtp.c benchmarks/throughput/run.py ./
 RUN cc $CFLAGS $LDFLAGS -Wall -Wextra -Werror -o throughput-pjmedia rtp.c $(pkg-config --static --cflags --libs libpjproject)
 CMD ["python3", "run.py"]
 
+FROM engine AS codecs
+ENV CARGO_PROFILE_RELEASE_LTO=off
+WORKDIR /work/engine/benchmarks/codecs
+COPY benchmarks/codecs/Cargo.toml benchmarks/codecs/Cargo.lock benchmarks/codecs/probe.rs ./
+RUN set -eu; for name in baseline current reuse; do \
+        cargo build --release --locked --features "$name" && cp target/release/codec-probe "/work/probe-$name"; \
+        cargo build --release --locked --features "$name,count" && cp target/release/codec-probe "/work/probe-$name-count"; \
+    done
+WORKDIR /work
+COPY benchmarks/codecs/run.py ./
+CMD ["python3", "run.py"]
+
 FROM engine AS probes
 WORKDIR /work
 COPY benchmarks/size/*.c benchmarks/size/build-c.sh benchmarks/size/measure.py ./
