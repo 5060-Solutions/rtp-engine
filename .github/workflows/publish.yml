@@ -29,6 +29,11 @@ jobs:
           python3 scripts/check-release.py "$RELEASE_TAG"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Install current stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustc +stable --version
+          cargo +stable --version
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -36,8 +41,8 @@ jobs:
       - name: Test the release
         run: |
           ./scripts/fetch-g729-vectors.sh
-          cargo test --all-features --locked
-          cargo publish --dry-run --locked --registry crates-io
+          G729_REQUIRE_VECTORS=1 cargo +stable test --all-features --locked
+          cargo +stable publish --dry-run --locked --registry crates-io
 
   publish:
     needs: verify
@@ -52,11 +57,15 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Install current stable Rust
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable --version
       - name: Get a short-lived crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Upload the tested revision
         # Verification ran in a separate job without OIDC credentials.
-        run: cargo publish --locked --no-verify --registry crates-io
+        run: cargo +stable publish --locked --no-verify --registry crates-io
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
