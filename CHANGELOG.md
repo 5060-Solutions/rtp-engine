@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Send microphone audio, keepalives and telephone events in sequence from one `MediaSession` writer. A bounded queue accepts bursts without blocking capture or waiting for the next frame.
+- Stop sending startup silence as soon as microphone packets take over. Muted keepalives continue on their usual schedule.
+
 ## 0.2.3
 
 - Keep SRTP audio and video working across a sequence wrap when a sender discards part of a packet batch. Late fragments from the previous cycle use their original counter.
