@@ -31,7 +31,8 @@ use crate::error::{Error, Result};
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 type HmacSha1 = Hmac<Sha1>;
 
-const AUTH_TAG_LEN: usize = 10;
+/// Space to leave after a plain packet when sealing it in place (SHA1-80).
+pub const AUTH_TAG_LEN: usize = 10;
 const MASTER_KEY_LEN: usize = 16;
 const MASTER_SALT_LEN: usize = 14;
 
@@ -258,12 +259,24 @@ impl SrtpContext {
 
     /// Encrypt and authenticate an RTP packet.
     pub fn protect_rtp(&mut self, rtp_packet: &[u8]) -> Result<Vec<u8>> {
-        if rtp_packet.len() < 12 {
-            return Err(Error::rtp("RTP packet too short"));
-        }
         let header_len =
             rtp_header_len(rtp_packet).ok_or_else(|| Error::rtp("RTP packet truncated"))?;
+        let mut output = Vec::with_capacity(rtp_packet.len() + AUTH_TAG_LEN);
+        output.extend_from_slice(rtp_packet);
+        self.seal_rtp(&mut output, header_len)?;
+        Ok(output)
+    }
 
+    /// Encrypt an owned datagram and append the authentication tag.
+    /// Reserve [`AUTH_TAG_LEN`] bytes of spare capacity to avoid reallocating.
+    /// Send the result only on success.
+    pub fn protect_rtp_in_place(&mut self, packet: &mut Vec<u8>) -> Result<()> {
+        let header_len =
+            rtp_header_len(packet).ok_or_else(|| Error::rtp("RTP packet truncated"))?;
+        self.seal_rtp(packet, header_len)
+    }
+
+    fn seal_rtp(&mut self, rtp_packet: &mut Vec<u8>, header_len: usize) -> Result<()> {
         let seq = u16::from_be_bytes([rtp_packet[2], rtp_packet[3]]);
         let ssrc =
             u32::from_be_bytes([rtp_packet[8], rtp_packet[9], rtp_packet[10], rtp_packet[11]]);
@@ -279,13 +292,10 @@ impl SrtpContext {
 
         let iv = build_iv(&self.session_salt, ssrc, self.tx.roc, seq);
 
-        let mut output = rtp_packet.to_vec();
-        aes_128_cm_encrypt(&self.session_key, &iv, &mut output[header_len..])?;
-
-        let tag = compute_rtp_auth_tag(&self.session_auth_key, &output, self.tx.roc)?;
-        output.extend_from_slice(&tag);
-
-        Ok(output)
+        aes_128_cm_encrypt(&self.session_key, &iv, &mut rtp_packet[header_len..])?;
+        let tag = compute_rtp_auth_tag(&self.session_auth_key, rtp_packet, self.tx.roc)?;
+        rtp_packet.extend_from_slice(&tag);
+        Ok(())
     }
 
     /// Verify and decrypt an SRTP packet.
@@ -295,6 +305,23 @@ impl SrtpContext {
     /// was already received or is older than the replay window. Neither moves
     /// the receive state.
     pub fn unprotect_rtp(&mut self, srtp_packet: &[u8]) -> Result<Vec<u8>> {
+        let (header_len, iv) = self.authenticate_rtp(srtp_packet)?;
+        let mut output = srtp_packet[..srtp_packet.len() - AUTH_TAG_LEN].to_vec();
+        aes_128_cm_encrypt(&self.session_key, &iv, &mut output[header_len..])?;
+        Ok(output)
+    }
+
+    /// Authenticate, check replay protection, then decrypt the receive buffer.
+    /// The returned slice ends before the authentication tag. An invalid tag,
+    /// malformed header or replay leaves the supplied bytes unchanged.
+    pub fn unprotect_rtp_in_place<'a>(&mut self, packet: &'a mut [u8]) -> Result<&'a [u8]> {
+        let (header_len, iv) = self.authenticate_rtp(packet)?;
+        let length = packet.len() - AUTH_TAG_LEN;
+        aes_128_cm_encrypt(&self.session_key, &iv, &mut packet[header_len..length])?;
+        Ok(&packet[..length])
+    }
+
+    fn authenticate_rtp(&mut self, srtp_packet: &[u8]) -> Result<(usize, [u8; 16])> {
         if srtp_packet.len() < 12 + AUTH_TAG_LEN {
             return Err(Error::srtp("SRTP packet too short"));
         }
@@ -347,10 +374,7 @@ impl SrtpContext {
         self.remember_source(position, state);
 
         let iv = build_iv(&self.session_salt, ssrc, estimated_roc, seq);
-        let mut output = authenticated_portion.to_vec();
-        aes_128_cm_encrypt(&self.session_key, &iv, &mut output[header_len..])?;
-
-        Ok(output)
+        Ok((header_len, iv))
     }
 
     /// Store a source's receive state. Never evicts: the caller has already
@@ -625,6 +649,46 @@ pub fn build_sdp_crypto_line(b64_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_place_rtp_matches_owned_and_rejects_changes_before_decrypting() {
+        let (mut tx, key) = SrtpContext::generate().unwrap();
+        let mut reference = SrtpContext::from_base64(&key).unwrap();
+        let mut rx = SrtpContext::from_base64(&key).unwrap();
+        let mut slot = Vec::with_capacity(512);
+        let ptr = slot.as_ptr();
+        for seq in [65534, 65535, 0, 1] {
+            let mut h = crate::rtp::RtpHeader::new(0, seq, 160, 42);
+            h.extension = true;
+            h.extension_data = Some(vec![0xbe, 0xde, 0, 1, 0x41, 10, 20, 0]);
+            h.csrc.push(17);
+            let expected = h.packet_bytes(&[0xfa; 160]);
+            slot.clear();
+            slot.extend_from_slice(&expected);
+            tx.protect_rtp_in_place(&mut slot).unwrap();
+            assert_eq!(slot.as_ptr(), ptr);
+            assert_eq!(slot, reference.protect_rtp(&expected).unwrap());
+            let mut bad = slot.clone();
+            bad[44] ^= 1;
+            let untouched = bad.clone();
+            assert!(rx.unprotect_rtp_in_place(&mut bad).is_err());
+            assert_eq!(bad, untouched);
+            let mut duplicate = slot.clone();
+            let clear = rx.unprotect_rtp_in_place(&mut slot).unwrap();
+            assert_eq!(clear.as_ptr(), ptr);
+            assert_eq!(clear, expected);
+            let original = duplicate.clone();
+            assert!(matches!(
+                rx.unprotect_rtp_in_place(&mut duplicate),
+                Err(Error::SrtpReplay)
+            ));
+            assert_eq!(duplicate, original);
+        }
+        let mut truncated = vec![0x90; 12];
+        assert!(tx.protect_rtp_in_place(&mut truncated).is_err());
+        assert!(rx.unprotect_rtp_in_place(&mut truncated).is_err());
+        assert_eq!(truncated, [0x90; 12]);
+    }
 
     #[test]
     fn test_roundtrip_rtp() {

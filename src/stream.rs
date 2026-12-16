@@ -396,17 +396,8 @@ impl StreamCore {
             None => datagram,
         };
 
-        let header = RtpHeader::parse(packet).ok_or(Dropped::Malformed)?;
-        let start = header.header_length();
-        let mut end = packet.len();
-        if header.padding {
-            let pad = usize::from(*packet.last().ok_or(Dropped::Malformed)?);
-            if pad == 0 || pad > end - start {
-                return Err(Dropped::Malformed);
-            }
-            end -= pad;
-        }
-        let payload = packet.get(start..end).ok_or(Dropped::Malformed)?;
+        let header = crate::rtp::RtpView::parse(packet).ok_or(Dropped::Malformed)?;
+        let payload = header.payload;
 
         let is_audio = header.payload_type == self.config.payload_type;
         let is_dtmf = Some(header.payload_type) == self.config.dtmf_payload_type;
@@ -599,12 +590,13 @@ impl StreamCore {
 
     /// Serialize, protect and count one packet, advancing the sequence.
     fn finish(&mut self, header: RtpHeader, payload: &[u8]) -> Result<Vec<u8>> {
-        let mut packet = header.to_bytes();
-        packet.extend_from_slice(payload);
         self.seq = self.seq.wrapping_add(1);
-        let packet = match self.srtp.as_mut() {
-            Some(srtp) => srtp.outbound.protect_rtp(&packet)?,
-            None => packet,
+        let packet = if let Some(srtp) = self.srtp.as_mut() {
+            let mut wire = header.packet_with_tailroom(payload, crate::srtp::AUTH_TAG_LEN);
+            srtp.outbound.protect_rtp_in_place(&mut wire)?;
+            wire
+        } else {
+            header.packet_bytes(payload)
         };
         self.stats.packets_sent += 1;
         self.stats.bytes_sent += packet.len() as u64;

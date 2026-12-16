@@ -1,7 +1,7 @@
 use super::h264::{H264Frame, H264Picture};
 use super::vp8::{Vp8Frame, Vp8Picture};
 use super::{MAX_PACKETS, MAX_PAYLOAD, VideoError, check_pt, feedback};
-use crate::rtp::{RtpHeader, RtpPacket, parse_rtp};
+use crate::rtp::{RtpHeader, RtpPacket, RtpView};
 use std::time::Duration;
 
 const WINDOW: u16 = 32;
@@ -87,9 +87,14 @@ impl<A: Assembly> Receiver<A> {
 
     fn push_rtp(&mut self, data: &[u8], now: Duration) -> Vec<A::Frame> {
         if data.len() <= 65_507
-            && let Some((header, payload)) = parse_rtp(data)
+            && let Some(view) = RtpView::parse(data)
         {
-            return self.receive(&header, payload, now);
+            // The assembler uses only the fixed fields. Keep extensions
+            // and CSRCs borrowed and let the view validate padding once.
+            let mut header =
+                RtpHeader::new(view.payload_type, view.sequence, view.timestamp, view.ssrc);
+            header.marker = view.marker;
+            return self.receive(&header, view.payload, now);
         }
         self.stats.invalid_packets += 1;
         Vec::new()

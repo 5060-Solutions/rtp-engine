@@ -19,11 +19,9 @@ impl PcmuEncoder {
 }
 
 impl AudioEncoder for PcmuEncoder {
+    #[inline]
     fn encode(&mut self, pcm: &[i16], output: &mut Vec<u8>) -> usize {
-        output.reserve(pcm.len());
-        for &sample in pcm {
-            output.push(linear_to_ulaw(sample));
-        }
+        output.extend(pcm.iter().copied().map(linear_to_ulaw));
         pcm.len()
     }
 
@@ -50,11 +48,9 @@ impl PcmuDecoder {
 }
 
 impl AudioDecoder for PcmuDecoder {
+    #[inline]
     fn decode(&mut self, encoded: &[u8], output: &mut Vec<i16>) {
-        output.reserve(encoded.len());
-        for &b in encoded {
-            output.push(ulaw_to_linear(b));
-        }
+        output.extend(encoded.iter().copied().map(ulaw_to_linear));
     }
 
     fn codec_type(&self) -> CodecType {
@@ -76,11 +72,9 @@ impl PcmaEncoder {
 }
 
 impl AudioEncoder for PcmaEncoder {
+    #[inline]
     fn encode(&mut self, pcm: &[i16], output: &mut Vec<u8>) -> usize {
-        output.reserve(pcm.len());
-        for &sample in pcm {
-            output.push(linear_to_alaw(sample));
-        }
+        output.extend(pcm.iter().copied().map(linear_to_alaw));
         pcm.len()
     }
 
@@ -107,11 +101,9 @@ impl PcmaDecoder {
 }
 
 impl AudioDecoder for PcmaDecoder {
+    #[inline]
     fn decode(&mut self, encoded: &[u8], output: &mut Vec<i16>) {
-        output.reserve(encoded.len());
-        for &b in encoded {
-            output.push(alaw_to_linear(b));
-        }
+        output.extend(encoded.iter().copied().map(alaw_to_linear));
     }
 
     fn codec_type(&self) -> CodecType {
@@ -122,109 +114,195 @@ impl AudioDecoder for PcmaDecoder {
 // --- G.711 μ-law implementation (ITU-T G.711) ---
 
 const ULAW_BIAS: i16 = 0x84;
-const ULAW_MAX: i16 = 0x7FFF;
 
-/// Convert a 16-bit linear PCM sample to 8-bit μ-law.
+/// Convert a signed sample without a branch per segment. With the bias the
+/// leading bit is always in position 7..=14, including saturated i16::MIN.
+#[inline]
 fn linear_to_ulaw(sample: i16) -> u8 {
-    let sign: u8;
-    let mut pcm = sample;
-
-    if pcm < 0 {
-        sign = 0x80;
-        pcm = if pcm == i16::MIN { ULAW_MAX } else { -pcm };
-    } else {
-        sign = 0;
-    }
-
-    pcm = pcm.saturating_add(ULAW_BIAS);
-
-    let mut exponent = 7u8;
-    let mut mask = 0x4000i16;
-    while exponent > 0 && (pcm & mask) == 0 {
-        exponent -= 1;
-        mask >>= 1;
-    }
-
-    let mantissa = ((pcm >> (exponent + 3)) & 0x0F) as u8;
-    !(sign | (exponent << 4) | mantissa)
+    let magnitude = sample.saturating_abs().saturating_add(ULAW_BIAS) as u16;
+    let exponent = 8 - magnitude.leading_zeros();
+    let mantissa = (magnitude >> (exponent + 3)) as u8 & 15;
+    let sign = (sample >> 8) as u8 & 0x80;
+    !(sign | ((exponent as u8) << 4) | mantissa)
 }
 
-/// Convert an 8-bit μ-law sample to 16-bit linear PCM.
+#[inline]
 fn ulaw_to_linear(ulaw: u8) -> i16 {
-    let ulaw = !ulaw;
-    let sign = ulaw & 0x80;
-    let exponent = ((ulaw >> 4) & 0x07) as i32;
-    let mantissa = (ulaw & 0x0F) as i32;
-    let mut sample = ((mantissa << 3) + ULAW_BIAS as i32) << exponent;
-    sample -= ULAW_BIAS as i32;
-    if sign != 0 {
-        -sample as i16
-    } else {
-        sample as i16
-    }
+    let bits = i16::from(!ulaw);
+    let value = (((bits & 15) * 8 + ULAW_BIAS) << ((bits >> 4) & 7)) - ULAW_BIAS;
+    if bits & 128 == 0 { value } else { -value }
 }
 
-// --- G.711 A-law implementation (ITU-T G.711) ---
-
-const ALAW_SEG_END: [i16; 8] = [0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF];
-
-/// Convert a 16-bit linear PCM sample to 8-bit A-law.
+/// The first two A-law segments share a step of 16 PCM units.
+#[inline]
 fn linear_to_alaw(sample: i16) -> u8 {
-    let sign: u8;
-    let abs_sample: i16;
-
-    if sample >= 0 {
-        sign = 0xD5;
-        abs_sample = sample;
-    } else {
-        sign = 0x55;
-        abs_sample = if sample == i16::MIN {
-            i16::MAX
-        } else {
-            -sample
-        };
-    }
-
-    let sample = abs_sample >> 3;
-
-    let mut seg = 0usize;
-    while seg < 8 && sample > ALAW_SEG_END[seg] {
-        seg += 1;
-    }
-
-    let aval = if seg >= 8 {
-        0x7F
-    } else if seg < 2 {
-        (sample >> 1) as u8
-    } else {
-        ((seg as u8) << 4) | ((sample >> seg) & 0x0F) as u8
-    };
-
-    aval ^ sign
+    let magnitude = sample.saturating_abs() as u16;
+    let segment = 8 - (magnitude | 128).leading_zeros();
+    let mantissa = (magnitude >> (segment.max(1) + 3)) as u8 & 15;
+    let sign = (sample >> 8) as u8 & 0x80;
+    (((segment as u8) << 4) | mantissa) ^ sign ^ 0xd5
 }
 
-/// Convert an 8-bit A-law sample to 16-bit linear PCM.
+#[inline]
 fn alaw_to_linear(alaw: u8) -> i16 {
-    let alaw = alaw ^ 0x55;
-    let seg = ((alaw & 0x70) >> 4) as i32;
-    let value = ((alaw & 0x0F) << 1) | 1;
-
-    let sample = if seg == 0 {
-        (value as i32) << 3
+    let bits = i16::from(alaw ^ 0x55);
+    let segment = (bits >> 4) & 7;
+    let step = (bits & 15) * 2 + 1;
+    let value = if segment == 0 {
+        step * 8
     } else {
-        ((value as i32) | 0x20) << (seg + 2)
+        (step | 32) << (segment + 2)
     };
-
-    if (alaw & 0x80) != 0 {
-        sample as i16
-    } else {
-        -(sample as i16)
-    }
+    if bits & 128 == 0 { -value } else { value }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reference segment searches from 0.2.0. Exercise the entire 16-bit
+    // PCM domain, not just the 14-bit inputs shared with the C benchmark.
+    #[test]
+    fn every_g711_code_and_pcm_sample_is_bit_exact() {
+        let pcm: Vec<_> = (i16::MIN..=i16::MAX).collect();
+        let codes: Vec<_> = (u8::MIN..=u8::MAX).collect();
+        for (enc, dec, encode, decode) in [
+            (
+                &mut PcmuEncoder as &mut dyn AudioEncoder,
+                &mut PcmuDecoder as &mut dyn AudioDecoder,
+                reference::linear_to_ulaw as fn(i16) -> u8,
+                reference::ulaw_to_linear as fn(u8) -> i16,
+            ),
+            (
+                &mut PcmaEncoder,
+                &mut PcmaDecoder,
+                reference::linear_to_alaw,
+                reference::alaw_to_linear,
+            ),
+        ] {
+            let mut compressed = vec![123];
+            assert_eq!(enc.encode(&pcm, &mut compressed), pcm.len());
+            assert_eq!(compressed[0], 123);
+            assert!(
+                compressed[1..]
+                    .iter()
+                    .copied()
+                    .eq(pcm.iter().copied().map(encode))
+            );
+            let mut expanded = vec![123];
+            dec.decode(&codes, &mut expanded);
+            assert_eq!(expanded[0], 123);
+            assert!(
+                expanded[1..]
+                    .iter()
+                    .copied()
+                    .eq(codes.iter().copied().map(decode))
+            );
+        }
+    }
+
+    mod reference {
+        const ULAW_BIAS: i16 = 0x84;
+        const ULAW_MAX: i16 = 0x7FFF;
+
+        /// Convert a 16-bit linear PCM sample to 8-bit μ-law.
+        pub(super) fn linear_to_ulaw(sample: i16) -> u8 {
+            let sign: u8;
+            let mut pcm = sample;
+
+            if pcm < 0 {
+                sign = 0x80;
+                pcm = if pcm == i16::MIN { ULAW_MAX } else { -pcm };
+            } else {
+                sign = 0;
+            }
+
+            pcm = pcm.saturating_add(ULAW_BIAS);
+
+            let mut exponent = 7u8;
+            let mut mask = 0x4000i16;
+            while exponent > 0 && (pcm & mask) == 0 {
+                exponent -= 1;
+                mask >>= 1;
+            }
+
+            let mantissa = ((pcm >> (exponent + 3)) & 0x0F) as u8;
+            !(sign | (exponent << 4) | mantissa)
+        }
+
+        /// Convert an 8-bit μ-law sample to 16-bit linear PCM.
+        pub(super) fn ulaw_to_linear(ulaw: u8) -> i16 {
+            let ulaw = !ulaw;
+            let sign = ulaw & 0x80;
+            let exponent = ((ulaw >> 4) & 0x07) as i32;
+            let mantissa = (ulaw & 0x0F) as i32;
+            let mut sample = ((mantissa << 3) + ULAW_BIAS as i32) << exponent;
+            sample -= ULAW_BIAS as i32;
+            if sign != 0 {
+                -sample as i16
+            } else {
+                sample as i16
+            }
+        }
+
+        // --- G.711 A-law implementation (ITU-T G.711) ---
+
+        const ALAW_SEG_END: [i16; 8] = [0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF];
+
+        /// Convert a 16-bit linear PCM sample to 8-bit A-law.
+        pub(super) fn linear_to_alaw(sample: i16) -> u8 {
+            let sign: u8;
+            let abs_sample: i16;
+
+            if sample >= 0 {
+                sign = 0xD5;
+                abs_sample = sample;
+            } else {
+                sign = 0x55;
+                abs_sample = if sample == i16::MIN {
+                    i16::MAX
+                } else {
+                    -sample
+                };
+            }
+
+            let sample = abs_sample >> 3;
+
+            let mut seg = 0usize;
+            while seg < 8 && sample > ALAW_SEG_END[seg] {
+                seg += 1;
+            }
+
+            let aval = if seg >= 8 {
+                0x7F
+            } else if seg < 2 {
+                (sample >> 1) as u8
+            } else {
+                ((seg as u8) << 4) | ((sample >> seg) & 0x0F) as u8
+            };
+
+            aval ^ sign
+        }
+
+        /// Convert an 8-bit A-law sample to 16-bit linear PCM.
+        pub(super) fn alaw_to_linear(alaw: u8) -> i16 {
+            let alaw = alaw ^ 0x55;
+            let seg = ((alaw & 0x70) >> 4) as i32;
+            let value = ((alaw & 0x0F) << 1) | 1;
+
+            let sample = if seg == 0 {
+                (value as i32) << 3
+            } else {
+                ((value as i32) | 0x20) << (seg + 2)
+            };
+
+            if (alaw & 0x80) != 0 {
+                sample as i16
+            } else {
+                -(sample as i16)
+            }
+        }
+    }
 
     #[test]
     fn test_ulaw_roundtrip() {
