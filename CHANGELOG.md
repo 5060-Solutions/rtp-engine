@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2
+
+- Reuse audio packet and datagram storage with `AudioEncoder::encode_packets_into` and `StreamCore::packetize_into`. `MediaStream` now uses reusable sends and `ingest_in_place` for authenticated receive. Existing owned APIs remain available.
+- Compact the G.722 filter history and replace iterative G.729 fixed-point operations. Keep the G.722 FFmpeg results and G.729 Annex A/B reference vectors bit-exact.
+- Borrow Opus samples without copying and decode into the caller's buffer. `set_opus_complexity` on the encoder or `StreamCore` makes the CPU and sound quality tradeoff opt-in.
+- Split H.264 Annex B with a faster start-code scan and reuse payload storage for both H.264 and VP8 with `VideoBatch`.
+- Add optional per-direction `PcmFilter` hooks to device sessions, with a reset on capture discontinuity and control-thread teardown.
+- Add reproducible [codec measurements](benchmarks/codecs) for plain RTP, SRTP and video, refresh the [size comparison](benchmarks/size) and fix the performance links in the README.
+
 ## 0.2.1
 
 - Encode and decode G.711 μ-law and A-law without a per-sample segment search. Tests compare every possible input with 0.2.0.

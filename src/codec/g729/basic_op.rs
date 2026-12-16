@@ -71,7 +71,7 @@ pub fn negate(a: i16) -> i16 {
 #[inline]
 pub fn shl(a: i16, n: i16) -> i16 {
     if n < 0 {
-        return shr(a, -n);
+        return shr(a, n.saturating_neg());
     }
     let r = i64::from(a) << n.min(40);
     if (n > 15 && a != 0) || r != i64::from(r as i16) {
@@ -85,7 +85,7 @@ pub fn shl(a: i16, n: i16) -> i16 {
 #[inline]
 pub fn shr(a: i16, n: i16) -> i16 {
     if n < 0 {
-        shl(a, -n)
+        shl(a, n.saturating_neg())
     } else if n >= 15 {
         if a < 0 { -1 } else { 0 }
     } else {
@@ -180,28 +180,26 @@ pub fn l_abs(x: i32) -> i32 {
     if x == MIN_32 { MAX_32 } else { x.abs() }
 }
 
-pub fn l_shl(mut x: i32, n: i16) -> i32 {
+/// Shift in a wide accumulator. Any nonzero 32-bit value has saturated
+/// by the 32nd left shift. Preserve the sticky overflow flag even when
+/// the clipped result is identical to the original value.
+#[inline]
+pub fn l_shl(x: i32, n: i16) -> i32 {
     if n <= 0 {
-        return l_shr(x, -n);
+        return x >> n.saturating_neg().min(31);
     }
-    for _ in 0..n {
-        if x > 0x3fff_ffff {
-            set_overflow();
-            return MAX_32;
-        }
-        if x < -0x4000_0000 {
-            set_overflow();
-            return MIN_32;
-        }
-        x *= 2;
+    let shifted = i64::from(x) << n.min(32);
+    if shifted != i64::from(shifted as i32) {
+        set_overflow();
+        return if x < 0 { MIN_32 } else { MAX_32 };
     }
-    x
+    shifted as i32
 }
 
 #[inline]
 pub fn l_shr(x: i32, n: i16) -> i32 {
     if n < 0 {
-        l_shl(x, -n)
+        l_shl(x, n.saturating_neg())
     } else if n >= 31 {
         if x < 0 { -1 } else { 0 }
     } else {
@@ -267,18 +265,9 @@ pub fn div_s(num: i16, den: i16) -> i16 {
     if num >= den {
         return MAX_16;
     }
-    let mut out: i16 = 0;
-    let mut n = i32::from(num);
-    let d = i32::from(den);
-    for _ in 0..15 {
-        out <<= 1;
-        n <<= 1;
-        if n >= d {
-            n -= d;
-            out += 1;
-        }
-    }
-    out
+    // Both operands are positive and strictly below 2^15. Integer
+    // division truncates exactly like the reference's 15 shift steps.
+    ((i32::from(num) << 15) / i32::from(den)) as i16
 }
 
 /// Split a 32-bit value into the reference's double-precision `hi`/`lo`.
@@ -360,6 +349,68 @@ mod tests {
         assert_eq!(div_s(1, 2), 0x4000);
         assert_eq!(div_s(5, 5), MAX_16);
         assert_eq!(div_s(0, 5), 0);
+    }
+
+    #[test]
+    fn wide_shift_matches_saturating_steps_including_overflow() {
+        let mut seed = 5060u32;
+        let edges = [
+            MIN_32,
+            MIN_32 + 1,
+            -0x4000_0000,
+            -3,
+            -1,
+            0,
+            1,
+            3,
+            0x4000_0000,
+            MAX_32,
+        ];
+        for x in edges.into_iter().chain((0..1024).map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as i32
+        })) {
+            for n in (-33i16..=33).chain([MIN_16, MAX_16]) {
+                let mut expected = x;
+                let mut clipped = false;
+                if n <= 0 {
+                    expected >>= (-i32::from(n)).min(31);
+                } else {
+                    for _ in 0..n.min(33) {
+                        clipped |= expected.checked_mul(2).is_none();
+                        expected = expected.saturating_mul(2);
+                    }
+                }
+                clear_overflow();
+                assert_eq!(l_shl(x, n), expected);
+                assert_eq!(overflow(), clipped);
+                assert_eq!(l_shl(0, 1), 0);
+                assert_eq!(overflow(), clipped);
+            }
+        }
+        clear_overflow();
+    }
+
+    #[test]
+    fn fractional_division_matches_long_division() {
+        for den in 1..=MAX_16 {
+            for num in [0, 1, den / 3, den / 2, den - 1, den] {
+                let mut remainder = i32::from(num);
+                let mut quotient = 0i16;
+                for _ in 0..15 {
+                    remainder *= 2;
+                    quotient <<= 1;
+                    if remainder >= i32::from(den) {
+                        remainder -= i32::from(den);
+                        quotient += 1;
+                    }
+                }
+                assert_eq!(div_s(num, den), quotient);
+            }
+        }
+        assert_eq!(div_s(2, 1), MAX_16);
+        assert_eq!(div_s(MIN_16, 2), 0);
+        assert_eq!(div_s(2, 0), 0);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 **rtp-engine** carries live audio, H.264 and VP8 video over RTP. Give it a microphone and speaker, drive a server call with 20 ms PCM frames, or work directly with packets. Your application handles signaling, chooses the media route and negotiates codecs and keys.
 
-[Quick start](#quick-start) · [Size comparison](#size-comparison) · [Performance](#performance) · [Audio](#audio) · [Video](#video) · [Loss demo](#watch-a-stream-recover) · [Build options](#build-options) · [Troubleshooting](#troubleshooting) · [Upgrade guide](https://github.com/5060-Solutions/rtp-engine/blob/main/CHANGELOG.md)
+[Quick start](#quick-start) · [Size comparison](#size-comparison) · [Performance](#performance) · [Codec benchmarks](#codec-benchmarks) · [Audio](#audio) · [Video](#video) · [Loss demo](#watch-a-stream-recover) · [Build options](#build-options) · [Troubleshooting](#troubleshooting) · [Upgrade guide](https://github.com/5060-Solutions/rtp-engine/blob/main/CHANGELOG.md)
 
 - **Softphone** — [`MediaSession`][session] connects your microphone and speakers to the negotiated media address.
 - **Voice bot or IVR** — [`MediaStream`][stream] sends and receives PCM on a Tokio UDP socket.
@@ -69,11 +69,11 @@ fn main() -> rtp_engine::Result<()> {
 
 ## Size comparison
 
-Each program reads 160 encoded PCMU bytes and emits the same 172-byte packet. The Linux ARM64 probes separate the app’s runtime from the media library. The [native host](benchmarks/size/host.c) uses C startup and I/O and calls Rust for the header.
+Each program reads 160 encoded PCMU bytes and emits the same 172-byte packet. The Linux ARM64 probes separate the app’s runtime from the media library. The [native host](https://github.com/5060-Solutions/rtp-engine/blob/main/benchmarks/size/host.c) uses C startup and I/O and calls Rust for the header.
 
 | Program | Executable | Shared libraries¹ | Total |
 | --- | ---: | ---: | ---: |
-| rtp-engine 0.2.1 in a native host, static compiler runtime | 66 KiB | 0 KiB | **66 KiB** |
+| rtp-engine 0.2.2 in a native host, static compiler runtime | 66 KiB | 0 KiB | **66 KiB** |
 | PJMEDIA 2.18 in a native host, either runtime setting | 66 KiB | 66 KiB | **133 KiB** |
 | rtp-engine in a native host, default linking | 66 KiB | 131 KiB | **197 KiB** |
 | rtp-engine in a standalone Rust CLI | 261 KiB | 131 KiB | **391 KiB** |
@@ -81,7 +81,7 @@ Each program reads 160 encoded PCMU bytes and emits the same 172-byte packet. Th
 
 ¹ Totals count linked libraries once, excluding system glibc and its loader. The compiler-runtime switch is `-static-libgcc`. It leaves glibc dynamically linked. Columns round independently.
 
-**Where do the bytes go?** The Rust CLI already totals 391 KiB with a fixed header and no RTP library. Replacing the fixed header with rtp-engine adds 300 bytes of executable text and initialized data in this build. A native host can link the Rust header writer without pulling in Rust’s command-line startup and I/O.
+**Where do the bytes go?** The Rust CLI already totals 391 KiB with a fixed header and no RTP library. Replacing the fixed header with rtp-engine adds 284 bytes of executable text and initialized data in this build. A native host can link the Rust header writer without pulling in Rust’s command-line startup and I/O.
 
 The standalone **media demos** total 455 KiB for H.264, 455 KiB for VP8, 776 KiB for G.722 over SRTP and 1.01 MiB for Opus over SRTP. The video demos take encoded pictures as input. A full softphone also includes signaling, device access, UI and codecs.
 
@@ -91,7 +91,7 @@ Run `./scripts/measure-size.sh` with Docker. [See the controls, exact byte count
 
 ![Time per operation for a 160-byte packet. Rust with buffer reuse takes 4.46 ns to build, 2.40 ns to parse and 33.78 ns for PCMU round trip. PJMEDIA takes 8.79, 4.09 and 108.56 ns.](https://raw.githubusercontent.com/5060-Solutions/rtp-engine/main/assets/performance.svg)
 
-Median of 93 batch averages per case on one Linux ARM64 virtual CPU on an Apple M4 Max. Each pair of bars has its own scale. Lower is faster.
+Results for rtp-engine 0.2.1. Median of 93 batch averages per case on one Linux ARM64 virtual CPU on an Apple M4 Max. Each pair of bars has its own scale. Lower is faster.
 
 | Work | Rust, reused buffer | Rust, owned API | PJMEDIA 2.18, reused buffer |
 | --- | ---: | ---: | ---: |
@@ -117,6 +117,29 @@ assert_eq!(view.sequence, 42);
 The owned Rust API still takes more time than PJMEDIA on packet-only operations. One 20 ms PCMU frame took 424.81 ns on [0.2.0][previous-performance] and 39.98 ns through the same API on 0.2.1. These measurements exclude sockets, encryption, scheduling, devices and playout.
 
 Run `./scripts/measure-performance.sh`. [Inspect the implementations, raw timings, allocation controls and p95 values][performance].
+
+### Codec benchmarks
+
+The [codec benchmark][codecs] compares 0.2.1 with 0.2.2 on identical inputs. Audio includes a full 20 ms frame through encoding, RTP, parsing and decoding. Video covers splitting and writing an already encoded picture. Lower is faster.
+
+![Median time to process a frame. G.722 takes 9.60 µs and H.264 packetization takes 392 ns with reusable buffers.](https://raw.githubusercontent.com/5060-Solutions/rtp-engine/main/assets/codecs.svg)
+
+<!-- codec-results -->
+| Work | 0.2.1 | 0.2.2 with reuse | Rust allocations per frame¹ |
+| --- | ---: | ---: | ---: |
+| G.711 μ-law | 63.78 ns | 41.60 ns | 4 → 0 |
+| G.711 A-law | 70.04 ns | 47.01 ns | 4 → 0 |
+| G.722 | 14.34 µs | 9.60 µs | 9 → 0 |
+| G.729 | 51.32 µs | 49.44 µs | 5 → 0 |
+| G.729 with DTX | 25.48 µs | 23.66 µs | 2.195 → 0 |
+| Opus | 154.82 µs | 153.46 µs | 5 → 0 |
+| H.264 | 3.19 µs | 391.90 ns | 6.781 → 0 |
+| VP8 | 261.49 ns | 214.73 ns | 5.781 → 0 |
+<!-- /codec-results -->
+
+¹ Median time across 93 batches per case on one Linux ARM64 virtual CPU. Allocations count Rust allocation and reallocation calls after warm-up. G.729 DTX includes silent frames. [See the owned API, SRTP, p95, raw samples and CPU settings][codecs].
+
+**Default Opus time was essentially unchanged.** The reusable path avoided five Rust allocations per frame in this test. Use `StreamCore::set_opus_complexity` to trade encoder effort for CPU time. The range is 0 through 10. Lower settings can change the sound. The engine keeps the libopus default unless you choose a level.
 
 ## Audio
 
@@ -146,11 +169,15 @@ fn start_audio(sockets: RtpSockets, peer: SocketAddr) -> rtp_engine::Result<Medi
 
 Allocate the pair with `RtpSockets::allocate().await?` inside a Tokio runtime and advertise `sockets.port()`. Keep the returned session for the call. It supports mute, DTMF, tones, audio levels, PCM taps and stereo WAV recording. Obtain consent before tapping or recording audio. Call `session.stop()` on hang-up.
 
+For custom signal processing, attach one `audio_proc::PcmFilter` to each direction with `set_capture_filter` and `set_render_filter`. Both default to off. Capture runs after echo control, render after decoding. Prepare and swap filters on a control thread. Keep the audio callback nonblocking and discard buffered speech on `reset`.
+
 ### Running without devices
 
 A [`MediaStream`][stream] runs on your task. Pace `send_frame` every 20 ms and handle `recv_frame` events for audio, DTMF and timeouts. Each audio frame tells you whether it was received, concealed or generated as silence. The default jitter buffer starts at 40 ms and adapts between 20 and 120 ms.
 
 Prefer your own event loop? [`StreamCore`][core] accepts datagrams through `ingest`, returns events from `playout` and hands you outgoing datagrams from `packetize`. You supply the time and the sockets.
+
+For a long-running stream, keep one `stream::DatagramBatch` per sender. Send only the slice returned by `packetize_into`. It can be empty during silence or hold several datagrams at the end of a digit. Call `ingest_in_place` with a mutable socket buffer to decrypt there. The jitter buffer keeps its own payload.
 
 ### Protecting the call
 
@@ -168,6 +195,8 @@ Enable `video` for both payload formats. The application handles camera access, 
 1. **Receive.** Use one receiver per SSRC. Feed `push_rtp` authenticated, decrypted RTP. Supply elapsed time from one monotonic clock to both `push_rtp` and `poll`.
 2. **Recover.** In-order packets proceed immediately. With regular polling a gap waits up to 32 packets or 30 ms. After damage the receiver waits for an H.264 IDR or VP8 keyframe. When negotiated, `take_pli` returns a rate-limited [Picture Loss Indication](https://www.rfc-editor.org/rfc/rfc4585#section-6.3.1) to send over RTCP.
 3. **Synchronize.** Derive timestamps from capture time with `video_timestamp`. Use `SenderClock` to map audio and video to NTP time from RTCP sender reports when the tracks share a clock and CNAME.
+
+For repeated sends, keep one `rtp::video::VideoBatch` and use `packetize_annex_b_into` for Annex B or `packetize_into` for NAL units and VP8. Serialize the borrowed packets with `RtpPacket::write_to`. Consume the returned slice before using the batch again.
 
 Both formats limit a picture to 2 MiB and 4,096 packets. H.264 counts Annex B start codes and allows up to 1,024 NAL units. See the [video API][video] for timing and feedback details.
 
@@ -267,6 +296,8 @@ Choose either the [MIT License](https://github.com/5060-Solutions/rtp-engine/blo
 [vp8-example]: https://github.com/5060-Solutions/rtp-engine/blob/main/examples/vp8.rs
 [rfc-h264]: https://www.rfc-editor.org/rfc/rfc6184
 [rfc-vp8]: https://www.rfc-editor.org/rfc/rfc7741
-[previous-performance]: https://github.com/5060-Solutions/rtp-engine/blob/927cc53/benchmarks/throughput/README.md\n[performance]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/throughput
+[previous-performance]: https://github.com/5060-Solutions/rtp-engine/blob/927cc53/benchmarks/throughput/README.md
+[performance]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/throughput
+[codecs]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/codecs
 [sizes]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/size
 [interop]: https://github.com/5060-Solutions/rtp-engine/blob/main/tests/ffmpeg_interop.rs

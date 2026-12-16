@@ -240,15 +240,23 @@ pub trait AudioEncoder: Send {
     /// Annex B) may produce none during silence, or split the audio where
     /// its packet format requires; each packet says where it starts.
     fn encode_packets(&mut self, pcm: &[i16], packets: &mut Vec<EncodedPacket>) {
-        let mut payload = Vec::new();
-        let consumed = self.encode(pcm, &mut payload);
-        let codec = self.codec_type();
-        let ticks = consumed as u64 * u64::from(codec.clock_rate()) / u64::from(codec.pcm_rate());
-        packets.push(EncodedPacket {
-            offset: 0,
-            duration: ticks as u32,
-            payload,
-        });
+        let slot = EncodedPacket::slot(packets, packets.len(), 0);
+        slot.encode_one(self, pcm);
+    }
+
+    /// Reuse the storage for a previous frame. Only the returned prefix is
+    /// ready for transmission. The remaining slots retain their allocations
+    /// across silence and split talkspurts. Keep `storage` private to a call.
+    ///
+    /// As with [`Self::encode_packets`], the default produces a single packet.
+    /// Encoders that split or suppress packets should override both methods.
+    fn encode_packets_into<'a>(
+        &mut self,
+        pcm: &[i16],
+        storage: &'a mut Vec<EncodedPacket>,
+    ) -> &'a [EncodedPacket] {
+        EncodedPacket::slot(storage, 0, 0).encode_one(self, pcm);
+        &storage[..1]
     }
 
     /// Turn discontinuous transmission on or off, for codecs that have it
@@ -257,6 +265,16 @@ pub trait AudioEncoder: Send {
     fn set_dtx(&mut self, enabled: bool) -> bool {
         let _ = enabled;
         false
+    }
+
+    /// Choose libopus encoder complexity from 0 to 10. Lower settings
+    /// reduce CPU use and can change quality. The default stays with libopus.
+    /// Other codecs return an error without changing the encoder.
+    #[cfg(feature = "opus")]
+    fn set_opus_complexity(&mut self, _level: u8) -> Result<()> {
+        Err(crate::error::Error::invalid_parameter(
+            "encoder is not Opus",
+        ))
     }
 
     /// Get the RTP payload type for this encoder.
@@ -277,6 +295,30 @@ pub struct EncodedPacket {
     pub duration: u32,
     /// The RTP payload.
     pub payload: Vec<u8>,
+}
+
+impl EncodedPacket {
+    fn slot(storage: &mut Vec<Self>, index: usize, offset: u32) -> &mut Self {
+        if index == storage.len() {
+            storage.push(Self {
+                offset,
+                duration: 0,
+                payload: Vec::new(),
+            });
+        }
+        let packet = &mut storage[index];
+        packet.offset = offset;
+        packet.duration = 0;
+        packet.payload.clear();
+        packet
+    }
+
+    fn encode_one(&mut self, encoder: &mut (impl AudioEncoder + ?Sized), pcm: &[i16]) {
+        let consumed = encoder.encode(pcm, &mut self.payload);
+        let codec = encoder.codec_type();
+        self.duration =
+            (consumed as u64 * u64::from(codec.clock_rate()) / u64::from(codec.pcm_rate())) as u32;
+    }
 }
 
 /// Trait for audio decoders.

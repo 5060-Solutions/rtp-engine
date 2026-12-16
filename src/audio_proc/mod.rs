@@ -12,6 +12,12 @@
 //! callbacks live in the media session, which is what makes this feasible
 //! here and not in the SIP layer above.
 
+#[cfg(feature = "device")]
+mod filter;
+#[cfg(feature = "device")]
+pub(crate) use filter::FilterSlot;
+#[cfg(feature = "device")]
+pub use filter::PcmFilter;
 pub mod frame;
 pub mod processor;
 

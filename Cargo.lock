@@ -257,6 +257,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1288,17 +1294,19 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rtp-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes",
  "audioadapter-buffers",
  "base64",
+ "bytemuck",
  "chrono",
  "cpal",
  "ctr",
  "env_logger",
  "hmac",
  "log",
+ "memchr",
  "opusic-c",
  "proptest",
  "rand",

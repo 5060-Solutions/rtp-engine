@@ -395,3 +395,36 @@ proptest! {
         let _=H264Packetizer::new(PT,SSRC,1,1200).unwrap().packetize_annex_b(1,&data);
     }
 }
+
+#[test]
+fn annex_b_batch_excludes_old_fragments_and_preserves_escaped_bytes() {
+    use rtp_engine::rtp::video::VideoBatch;
+    let mut tx = H264Packetizer::new(PT, SSRC, 65534, 10).unwrap();
+    let mut batch = VideoBatch::default();
+    let mut large = vec![0, 0, 0, 1, 0x65];
+    large.extend_from_slice(&[0x77; 21]);
+    let first = tx.packetize_annex_b_into(1000, &large, &mut batch).unwrap();
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[2].header.sequence, 0);
+    let ptr = first[0].payload.as_ptr();
+    for bad in [
+        &[1, 0, 0, 1, 0x65, 2][..],
+        &[0, 0, 1, 0, 0, 1, 0x41, 3],
+        &[0, 0, 1, 0x65, 0, 0, 1],
+    ] {
+        assert!(tx.packetize_annex_b_into(1100, bad, &mut batch).is_err());
+    }
+    let next = tx
+        .packetize_annex_b_into(1200, &[0, 0, 1, 0x41, 0, 0, 3, 1, 0x41, 0, 0], &mut batch)
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(ptr, next[0].payload.as_ptr());
+    assert_eq!(next[0].payload, [0x41, 0, 0, 3, 1, 0x41]);
+    assert_eq!(next[0].header.sequence, 1);
+    assert!(next[0].header.marker);
+    let last = tx.packetize_into(1300, &[IDR, P], &mut batch).unwrap();
+    assert_eq!(last.len(), 2);
+    assert!(!last[0].header.marker && last[1].header.marker);
+    assert_eq!(last[0].payload, IDR);
+    assert_eq!(last[1].payload, P);
+}

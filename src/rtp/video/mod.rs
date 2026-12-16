@@ -30,6 +30,61 @@ const MAX_NALS: usize = 1024;
 const MAX_PAYLOAD: usize = 65_507 - 12;
 const START: [u8; 4] = [0, 0, 0, 1];
 
+/// Reusable packet and NAL storage for one video sender. A batch can
+/// alternate between large keyframes and small inter frames. Only the
+/// slice returned by the packetizer contains packets for the new picture.
+#[derive(Default)]
+pub struct VideoBatch {
+    packets: Vec<crate::rtp::RtpPacket>,
+    ranges: Vec<std::ops::Range<usize>>,
+    retained: usize,
+}
+
+impl VideoBatch {
+    fn prepare(&mut self) {
+        // Bound retained payload memory even when a very large NAL moves
+        // to a different packet position on every frame.
+        if self.retained > 2 * MAX_FRAME_BYTES {
+            self.packets.clear();
+            self.retained = 0;
+        }
+    }
+}
+
+struct Output<'a> {
+    packets: &'a mut Vec<crate::rtp::RtpPacket>,
+    retained: &'a mut usize,
+}
+
+impl Output<'_> {
+    #[inline]
+    fn write(&mut self, index: usize, header: crate::rtp::RtpHeader, prefix: &[u8], data: &[u8]) {
+        let Some(packet) = self.packets.get_mut(index) else {
+            let mut payload = Vec::with_capacity(prefix.len() + data.len());
+            payload.extend_from_slice(prefix);
+            payload.extend_from_slice(data);
+            *self.retained += payload.capacity();
+            self.packets
+                .push(crate::rtp::RtpPacket::new(header, payload));
+            return;
+        };
+        // Only packetizers write these fixed headers. A borrowed batch
+        // never exposes mutable access to CSRCs or extensions.
+        packet.header.marker = header.marker;
+        packet.header.payload_type = header.payload_type;
+        packet.header.sequence = header.sequence;
+        packet.header.timestamp = header.timestamp;
+        packet.header.ssrc = header.ssrc;
+        let payload = &mut packet.payload;
+        payload.clear();
+        let old = payload.capacity();
+        payload.reserve_exact(prefix.len() + data.len());
+        *self.retained += payload.capacity() - old;
+        payload.extend_from_slice(prefix);
+        payload.extend_from_slice(data);
+    }
+}
+
 /// Derive an RTP timestamp from a capture offset measured from a common
 /// origin. Round once per frame to avoid accumulating fractional frame error.
 /// The 32-bit counter wraps naturally. Choose a random initial timestamp.

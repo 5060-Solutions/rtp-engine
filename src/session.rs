@@ -131,6 +131,10 @@ pub struct MediaSession {
     tap_remote: Arc<AudioTap>,
     #[cfg(feature = "device")]
     tap_mic: Arc<AudioTap>,
+    #[cfg(feature = "device")]
+    capture_filter: Arc<crate::audio_proc::FilterSlot>,
+    #[cfg(feature = "device")]
+    render_filter: Arc<crate::audio_proc::FilterSlot>,
 }
 
 impl MediaSession {
@@ -441,6 +445,10 @@ impl MediaSession {
         let tap_remote = Arc::new(AudioTap::new());
         #[cfg(feature = "device")]
         let tap_mic = Arc::new(AudioTap::new());
+        #[cfg(feature = "device")]
+        let capture_filter = Arc::new(crate::audio_proc::FilterSlot::default());
+        #[cfg(feature = "device")]
+        let render_filter = Arc::new(crate::audio_proc::FilterSlot::default());
 
         #[cfg(feature = "device")]
         let encoder = create_encoder(codec_type)?;
@@ -505,6 +513,7 @@ impl MediaSession {
             let tx_dtx = dtx.clone();
             let tx_tone = outgoing_tone;
             let tx_tap = tap_mic.clone();
+            let tx_filter = capture_filter.clone();
             let tx_tap_close = tap_mic.clone();
             std::thread::spawn(move || {
                 crate::audio_tap::run_closing_tap(&tx_tap_close, || {
@@ -529,6 +538,7 @@ impl MediaSession {
                         tx_dtx,
                         tx_tone,
                         tx_tap,
+                        tx_filter,
                     ) {
                         log::error!("Audio TX error: {}", e);
                     }
@@ -552,6 +562,7 @@ impl MediaSession {
             let rx_pt_ref = tx_payload_type.clone();
             let rx_tone = local_tone;
             let rx_tap = tap_remote.clone();
+            let rx_filter = render_filter.clone();
             let rx_tap_close = tap_remote.clone();
             std::thread::spawn(move || {
                 crate::audio_tap::run_closing_tap(&rx_tap_close, || {
@@ -570,6 +581,7 @@ impl MediaSession {
                         rx_voice,
                         rx_tone,
                         rx_tap,
+                        rx_filter,
                     ) {
                         log::error!("Audio RX error: {}", e);
                     }
@@ -614,6 +626,10 @@ impl MediaSession {
             tap_remote,
             #[cfg(feature = "device")]
             tap_mic,
+            #[cfg(feature = "device")]
+            capture_filter,
+            #[cfg(feature = "device")]
+            render_filter,
             muted,
             running,
             counters,
@@ -829,9 +845,30 @@ impl MediaSession {
         });
     }
 
+    /// Replace the optional microphone filter on a control thread. Runs
+    /// after device echo control and before taps, local tones and encoding.
+    /// Pass `None` to detach it. Muted audio never enters the filter.
+    #[cfg(feature = "device")]
+    pub fn set_capture_filter(&self, filter: Option<Box<dyn crate::audio_proc::PcmFilter>>) {
+        self.capture_filter.replace(filter);
+    }
+
+    /// Replace the optional speaker filter on a control thread. Runs after
+    /// decoding and loss concealment, before taps, local tones and playback.
+    /// The echo canceller observes the final speaker signal. Pass `None` to
+    /// detach the filter.
+    #[cfg(feature = "device")]
+    pub fn set_render_filter(&self, filter: Option<Box<dyn crate::audio_proc::PcmFilter>>) {
+        self.render_filter.replace(filter);
+    }
+
     /// Set mute state.
     pub fn set_mute(&self, mute: bool) {
         self.muted.store(mute, Ordering::Relaxed);
+        #[cfg(feature = "device")]
+        if mute {
+            self.capture_filter.request_reset();
+        }
     }
 
     /// Check if muted.
@@ -1003,6 +1040,8 @@ impl MediaSession {
         // caption task parked in `recv` would otherwise wait forever.
         #[cfg(feature = "device")]
         {
+            self.capture_filter.close();
+            self.render_filter.close();
             self.tap_remote.close();
             self.tap_mic.close();
         }
@@ -1097,6 +1136,7 @@ fn run_audio_tx(
     dtx: Arc<AtomicBool>,
     tone: ToneConsumer,
     tap: Arc<AudioTap>,
+    filter: Arc<crate::audio_proc::FilterSlot>,
 ) -> Result<()> {
     let host = crate::device::host();
     let device = match &input_device_name {
@@ -1162,6 +1202,7 @@ fn run_audio_tx(
     let rtp_ts_stride = codec_type.rtp_ticks_per_packet();
     let encoder = Arc::new(std::sync::Mutex::new(TxEncoder {
         encoder,
+        scratch: Vec::new(),
         audio_end: None,
     }));
     let sample_buffer = Arc::new(std::sync::Mutex::new(Vec::<f32>::with_capacity(1024)));
@@ -1250,9 +1291,17 @@ fn run_audio_tx(
                 if was_muted {
                     was_muted = false;
                     capture_path.reset();
+                    filter.request_reset();
+                    if let Ok(mut input) = sample_buffer.lock() {
+                        input.clear();
+                    }
+                    if let Ok(mut partial) = cb_pending.lock() {
+                        partial.clear();
+                    }
                 } else if skipped > 0 {
                     // Gaps while muted are never heard; nor is the first
                     // callback after a mute, which may be a fresh stream.
+                    filter.request_reset();
                     cb_gap_counters.record_mic_gaps(skipped);
                 }
 
@@ -1290,6 +1339,8 @@ fn run_audio_tx(
                     // Send exactly one packet's worth of samples per encode.
                     while pending.len() >= samples_per_frame {
                         let mut pcm: Vec<i16> = pending.drain(..samples_per_frame).collect();
+
+                        filter.process(&mut pcm, codec_rate, samples_per_frame);
 
                         // Live-caption tap: the processed microphone audio,
                         // before any injected tone, so captions transcribe the
@@ -1540,6 +1591,7 @@ fn keepalive_frame(
 /// keepalive sender, with where its last audio packet ended.
 #[cfg(feature = "device")]
 struct TxEncoder {
+    scratch: Vec<crate::codec::EncodedPacket>,
     encoder: Box<dyn AudioEncoder>,
     /// The RTP timestamp just past the last audio packet sent. A packet that
     /// does not start here follows a gap and starts a talkspurt.
@@ -1563,8 +1615,7 @@ impl TxEncoder {
         ssrc: u32,
     ) -> Vec<(u16, Vec<u8>)> {
         let base = ts.fetch_add(stride, Ordering::Relaxed);
-        let mut encoded = Vec::with_capacity(1);
-        self.encoder.encode_packets(pcm, &mut encoded);
+        let encoded = self.encoder.encode_packets_into(pcm, &mut self.scratch);
         let mut out = Vec::with_capacity(encoded.len());
         for p in encoded {
             let t = base.wrapping_add(p.offset);
@@ -1648,6 +1699,7 @@ fn run_audio_rx(
     voice: Arc<VoiceProcessor>,
     mut tone: ToneConsumer,
     tap: Arc<AudioTap>,
+    filter: Arc<crate::audio_proc::FilterSlot>,
 ) -> Result<()> {
     use std::collections::VecDeque;
 
@@ -1899,6 +1951,7 @@ fn run_audio_rx(
                         // codecs produce nothing and the device plays silence.
                         decoder.comfort_noise(samples_per_packet, &mut pcm);
                     }
+                    filter.process(&mut pcm, codec_rate, samples_per_packet);
                     // Live-caption tap: one frame per playout tick, silence
                     // when the codec produced nothing, so a listener keeps
                     // time through pauses. Before the local tone is mixed in,
@@ -2658,6 +2711,7 @@ mod tx_encoder_tests {
     fn run(dtx: bool, frames: &[Vec<i16>]) -> Vec<(usize, RtpHeader, usize)> {
         let mut tx = TxEncoder {
             encoder: create_encoder_with_dtx(CodecType::G729, dtx).unwrap(),
+            scratch: Vec::new(),
             audio_end: None,
         };
         let (seq, ts) = (AtomicU16::new(7), AtomicU32::new(1000));
@@ -2736,6 +2790,7 @@ mod tone_tx_tests {
         let mut outgoing = tone.consumer();
         let mut tx = TxEncoder {
             encoder: create_encoder_with_dtx(codec, false).unwrap(),
+            scratch: Vec::new(),
             audio_end: None,
         };
         let mut decoder = create_decoder(codec).unwrap();
@@ -2808,6 +2863,7 @@ mod tone_tx_tests {
         let sent = |mut tone: Option<&mut ToneConsumer>| {
             let mut tx = TxEncoder {
                 encoder: create_encoder_with_dtx(CodecType::G729, true).unwrap(),
+                scratch: Vec::new(),
                 audio_end: None,
             };
             let (seq, ts) = (AtomicU16::new(1), AtomicU32::new(0));

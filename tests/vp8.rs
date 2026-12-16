@@ -268,3 +268,24 @@ proptest! {
         let _=Vp8Packetizer::new(PT,SSRC,17,500).unwrap().packetize(0,&payload);
     }
 }
+
+#[test]
+fn reused_vp8_batch_advances_picture_id_only_after_success() {
+    use rtp_engine::rtp::video::VideoBatch;
+    let mut tx = Vp8Packetizer::new(PT, SSRC, 65535, 11).unwrap();
+    let mut batch = VideoBatch::default();
+    let first = tx.packetize_into(1, KEY, &mut batch).unwrap();
+    assert_eq!(first.len(), 2);
+    let ptr = first[0].payload.as_ptr();
+    let picture = |p: &RtpPacket| u16::from_be_bytes([p.payload[2], p.payload[3]]) & 0x7fff;
+    let id = picture(&first[0]);
+    assert_eq!(picture(&first[1]), id);
+    assert!(tx.packetize_into(2, &[], &mut batch).is_err());
+    let p = tx.packetize_into(3, DELTA, &mut batch).unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].payload.as_ptr(), ptr);
+    assert_eq!(p[0].header.sequence, 1);
+    assert_eq!(picture(&p[0]), (id + 1) & 0x7fff);
+    assert_eq!(&p[0].payload[4..], DELTA);
+    assert!(p[0].header.marker);
+}

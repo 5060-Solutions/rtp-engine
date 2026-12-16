@@ -19,7 +19,7 @@ Each probe reads 160 already encoded PCMU bytes from stdin and writes the serial
 | [C host calling Rust](host.c), static libgcc | 67,768 | 0 | 67,768 |
 | [PJMEDIA 2.18](pjmedia.c), default or static libgcc | 67,992 | 67,736 | 135,728 |
 | [C host calling Rust](host.c), default linking | 67,672 | 133,768 | 201,440 |
-| [rtp-engine 0.2.1](packet.rs) | 267,032 | 133,768 | 400,800 |
+| [rtp-engine 0.2.2](packet.rs) | 267,032 | 133,768 | 400,800 |
 | [GStreamer 1.26.2](gstreamer.c) | 67,648 | 5,213,928 | 5,281,576 |
 
 ### What changes in a native application?
@@ -58,7 +58,7 @@ A finished tool and the extra bytes added to an existing application answer diff
 | Program | Standalone bytes including linked libraries¹ | Executable text + data | Change in text + data |
 | --- | ---: | ---: | ---: |
 | Rust I/O control | 400,800 | 258,933 | — |
-| Rust with rtp-engine | 400,800 | 259,233 | +300 |
+| Rust with rtp-engine | 400,800 | 259,217 | +284 |
 | C I/O control | 67,600 | 2,636 | — |
 | C with PJMEDIA | 135,728 | 16,144 | +13,508 |
 | C with Rust, default linking | 201,440 | 4,182 | +1,546 |

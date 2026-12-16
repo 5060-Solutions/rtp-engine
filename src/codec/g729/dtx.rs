@@ -180,9 +180,8 @@ fn sid_codevector(c0: usize, c1: usize) -> [i16; M] {
 /// Two-stage M-best search over both predictors. Returns the predictor,
 /// the two codebook indices and the (unexpanded) codevector.
 fn qnt_e(errlsf: &[[i16; M]; 2], weight: &[i16; M]) -> (usize, [usize; 2], [i16; M]) {
-    const K1: usize = 4;
-    let (d1, best1, back1) = ml_search_1(errlsf, K1, 32);
-    let (best2, back2) = ml_search_2(&d1, weight, &back1, 16);
+    let (d1, best1, back1) = ml_search_1(errlsf);
+    let (best2, back2) = ml_search_2(&d1, weight, &back1);
     let c1 = best2;
     let c0 = best1[back2];
     let mode = back1[back2];
@@ -190,9 +189,8 @@ fn qnt_e(errlsf: &[[i16; M]; 2], weight: &[i16; M]) -> (usize, [usize; 2], [i16;
 }
 
 /// The `k` smallest of `sum` (first occurrence wins ties), as indices.
-fn k_best(sum: &mut [i16], k: usize) -> Vec<usize> {
-    let mut out = Vec::with_capacity(k);
-    for _ in 0..k {
+fn k_best<const K: usize>(sum: &mut [i16]) -> [usize; K] {
+    std::array::from_fn(|_| {
         let mut min = MAX_16;
         let mut at = 0;
         for (i, &v) in sum.iter().enumerate() {
@@ -202,50 +200,55 @@ fn k_best(sum: &mut [i16], k: usize) -> Vec<usize> {
             }
         }
         sum[at] = MAX_16;
-        out.push(at);
-    }
-    out
+        at
+    })
 }
+
+// The SID search always retains four candidates out of 2 × 32,
+// then selects one of 4 × 16. Keep both workspaces on the stack.
+const K1: usize = 4;
 
 /// First stage: for each predictor's residual, distance to each of the
 /// `mq` first-stage SID codevectors.
-fn ml_search_1(d: &[[i16; M]; 2], k: usize, mq: usize) -> (Vec<[i16; M]>, Vec<usize>, Vec<usize>) {
-    let mut sum = vec![0i16; d.len() * mq];
+fn ml_search_1(d: &[[i16; M]; 2]) -> ([[i16; M]; K1], [usize; K1], [usize; K1]) {
+    const MQ: usize = 32;
+    let mut sum = [0i16; 2 * MQ];
     for (p, dp) in d.iter().enumerate() {
-        for m in 0..mq {
+        for m in 0..MQ {
             let cb = &LSPCB1[PTRTAB_1[m] as usize];
             let mut acc = 0;
             for l in 0..M {
                 let tmp = sub(dp[l], cb[l]);
                 acc = l_mac(acc, tmp, tmp);
             }
-            sum[p * mq + m] = mult(extract_h(acc), MP[p]);
+            sum[p * MQ + m] = mult(extract_h(acc), MP[p]);
         }
     }
-    let picks = k_best(&mut sum, k);
-    let mut new_d = Vec::with_capacity(k);
-    let mut best = Vec::with_capacity(k);
-    let mut back = Vec::with_capacity(k);
-    for at in picks {
-        let (p, m) = (at / mq, at % mq);
+    let picks = k_best::<K1>(&mut sum);
+    let mut new_d = [[0; M]; K1];
+    let mut best = [0; K1];
+    let mut back = [0; K1];
+    for (i, at) in picks.into_iter().enumerate() {
+        let (p, m) = (at / MQ, at % MQ);
         let cb = &LSPCB1[PTRTAB_1[m] as usize];
         let mut nd = [0i16; M];
         for l in 0..M {
             nd[l] = sub(d[p][l], cb[l]);
         }
-        new_d.push(nd);
-        best.push(m);
-        back.push(p);
+        new_d[i] = nd;
+        best[i] = m;
+        back[i] = p;
     }
     (new_d, best, back)
 }
 
 /// Second stage, weighted: the single best (candidate, codevector) pair.
-fn ml_search_2(d: &[[i16; M]], weight: &[i16; M], ptr_prd: &[usize], mq: usize) -> (usize, usize) {
-    let mut sum = vec![0i16; d.len() * mq];
+fn ml_search_2(d: &[[i16; M]; K1], weight: &[i16; M], ptr_prd: &[usize; K1]) -> (usize, usize) {
+    const MQ: usize = 16;
+    let mut sum = [0i16; K1 * MQ];
     for (p, dp) in d.iter().enumerate() {
         let fg_sum = &NOISE_FG_SUM[ptr_prd[p]];
-        for m in 0..mq {
+        for m in 0..MQ {
             let mut acc = 0;
             for l in 0..M {
                 let half = usize::from(l >= M / 2);
@@ -256,11 +259,11 @@ fn ml_search_2(d: &[[i16; M]], weight: &[i16; M], ptr_prd: &[usize], mq: usize) 
                 tmp1 = extract_h(l_shl(l_mult(tmp1, tmp2), 3));
                 acc = l_mac(acc, tmp1, tmp2);
             }
-            sum[p * mq + m] = extract_h(acc);
+            sum[p * MQ + m] = extract_h(acc);
         }
     }
-    let at = k_best(&mut sum, 1)[0];
-    (at % mq, at / mq)
+    let at = k_best::<1>(&mut sum)[0];
+    (at % MQ, at / MQ)
 }
 
 /// Decode a SID frame's LSF indices (`index` = predictor, first, second).
