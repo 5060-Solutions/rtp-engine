@@ -2,18 +2,18 @@
 
 [![crates.io](https://img.shields.io/crates/v/rtp-engine?color=0284c7&label=crates.io)](https://crates.io/crates/rtp-engine) [![API documentation](https://docs.rs/rtp-engine/badge.svg)](https://docs.rs/rtp-engine/latest/rtp_engine/) [![Build and test](https://github.com/5060-Solutions/rtp-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/5060-Solutions/rtp-engine/actions/workflows/ci.yml) [![Rust 1.89 or newer](https://img.shields.io/badge/rustc-1.89%2B-1e405e)](https://github.com/5060-Solutions/rtp-engine/blob/main/Cargo.toml) [![MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-25796e)](#license)
 
-**rtp-engine** carries live audio and H.264 video over RTP. Give it a microphone and speaker, drive a server call with 20 ms PCM frames, or work directly with packets. Your application handles signaling, chooses the media route and negotiates codecs and keys.
+**rtp-engine** carries live audio, H.264 and VP8 video over RTP. Give it a microphone and speaker, drive a server call with 20 ms PCM frames, or work directly with packets. Your application handles signaling, chooses the media route and negotiates codecs and keys.
 
-[Quick start](#quick-start) · [Audio](#audio) · [Video](#video) · [Loss demo](#watch-a-stream-recover) · [Build options](#build-options) · [Troubleshooting](#troubleshooting) · [Upgrade guide](https://github.com/5060-Solutions/rtp-engine/blob/main/CHANGELOG.md)
+[Quick start](#quick-start) · [Size comparison](#size-comparison) · [Audio](#audio) · [Video](#video) · [Loss demo](#watch-a-stream-recover) · [Build options](#build-options) · [Troubleshooting](#troubleshooting) · [Upgrade guide](https://github.com/5060-Solutions/rtp-engine/blob/main/CHANGELOG.md)
 
 - **Softphone** — [`MediaSession`][session] connects your microphone and speakers to the negotiated media address.
 - **Voice bot or IVR** — [`MediaStream`][stream] sends and receives PCM on a Tokio UDP socket.
 - **Custom transport** — [`StreamCore`][core] handles packets on your clock, with your own I/O and pacing.
-- **H.264 endpoint** — [`H264Packetizer` and `H264Receiver`][video] move pictures between your encoder and decoder.
+- **Video endpoint** — [H.264 and VP8 packetizers and receivers][video] move encoded pictures between your encoder and decoder.
 
 ## Quick start
 
-Try either example from a checkout. Both use synthetic media and run without an account, microphone or camera.
+Run these examples from a checkout. They use synthetic media and need no account, microphone or camera.
 
 ```sh
 git clone https://github.com/5060-Solutions/rtp-engine.git
@@ -24,9 +24,12 @@ cargo run --locked --no-default-features --features stream --example headless
 
 # Reorder fragments, lose one, request a keyframe and recover
 cargo run --locked --no-default-features --features video --example h264
+
+# Split a VP8 keyframe, swap the last two packets and reassemble
+cargo run --locked --no-default-features --features video --example vp8
 ```
 
-See the source for [encrypted audio][audio-example] and [video recovery][video-example]. To try Opus, install [the native build tools](#build-options) and run the audio example with `--features stream,opus`.
+See the source for [encrypted audio][audio-example], [H.264 recovery][video-example] and [VP8 reassembly][vp8-example]. To try Opus, install [the native build tools](#build-options) and run the audio example with `--features stream,opus`.
 
 ### Add it to your project
 
@@ -35,7 +38,7 @@ See the source for [encrypted audio][audio-example] and [video recovery][video-e
 rtp-engine = "0.2"
 ```
 
-The defaults include audio devices, Opus and SRTP support. For a server, use `rtp-engine = { version = "0.2", default-features = false, features = ["stream"] }`. For H.264 transport alone, replace `"stream"` with `"video"`.
+The defaults include audio devices, Opus and SRTP support. For a server, use `rtp-engine = { version = "0.2", default-features = false, features = ["stream"] }`. For H.264 and VP8 transport alone, replace `"stream"` with `"video"`.
 
 ### Build your first packet
 
@@ -63,6 +66,22 @@ fn main() -> rtp_engine::Result<()> {
     Ok(())
 }
 ```
+
+## Size comparison
+
+How much code does it take to build one RTP packet? Three small programs read the same 160 bytes of encoded PCMU and emit the same 172 bytes on the wire. The benchmark checks every byte before measuring the stripped Linux ARM64 builds.
+
+| RTP library | Executable | Shared libraries¹ | Total |
+| --- | ---: | ---: | ---: |
+| PJMEDIA 2.18 | 66 KiB | 66 KiB | **133 KiB** |
+| rtp-engine 0.2.0 | 261 KiB | 131 KiB | **391 KiB** |
+| GStreamer 1.26.2 | 66 KiB | 5,092 KiB | **5.04 MiB** |
+
+¹ Each total counts linked libraries once, excluding glibc and its loader. Columns round independently. PJMEDIA and rtp-engine link statically into the probes. GStreamer uses Debian shared libraries, with plugins disabled. These numbers cover packet construction only.
+
+**With media enabled**, the standalone rtp-engine examples total 455 KiB for H.264, 455 KiB for VP8, 776 KiB for G.722 over SRTP and 1.01 MiB for Opus over SRTP. The video examples take encoded pictures as input. Audio includes encoding and decoding.
+
+Run `./scripts/measure-size.sh` with Docker. [See the source, exact byte counts and build settings][sizes].
 
 ## Audio
 
@@ -104,30 +123,34 @@ The `srtp` feature provides SRTP and SRTCP with AES-CM-128 and HMAC-SHA1-80. **E
 
 ## Video
 
-Enable `video` for [RFC 6184](https://www.rfc-editor.org/rfc/rfc6184) non-interleaved mode (`packetization-mode=1`). The application handles camera permission, encoding, decoding, congestion control, packet pacing and display. The engine works on encoded pictures.
+Enable `video` for both payload formats. The application handles camera access, compression, playback, congestion control and pacing. Each sender takes one complete encoded picture and a 90 kHz timestamp. Set the payload budget after reserving space for network, RTP and security headers.
 
-1. **Send.** Pass one picture as raw NAL units or Annex B to `H264Packetizer`. Set the payload budget after reserving space for network, RTP and security headers. Small NAL units go in single packets. Larger ones use FU-A fragments.
-2. **Receive.** Feed authenticated, decrypted RTP to `H264Receiver`. It accepts single NAL, STAP-A and FU-A packets and emits complete Annex B pictures. Use one receiver per SSRC. Supply elapsed time from one monotonic clock to both `push_rtp` and `poll`.
-3. **Recover.** In-order packets proceed immediately. A gap can wait up to 32 packets or 30 ms when polled regularly. The receiver discards damaged pictures and waits for an IDR keyframe. When negotiated, `take_pli` provides a rate-limited [Picture Loss Indication](https://www.rfc-editor.org/rfc/rfc4585#section-6.3.1) to send over RTCP.
-4. **Synchronize.** Derive 90 kHz timestamps from capture time with `video_timestamp`. Use `SenderClock` to map audio and video to NTP time from RTCP sender reports when they share a clock and CNAME.
+| Format | Send | Receive |
+| --- | --- | --- |
+| [H.264][rfc-h264] · `packetization-mode=1` | `H264Packetizer` takes NAL units or Annex B and sends single NAL or FU-A. | `H264Receiver` accepts single NAL, STAP-A and FU-A and emits Annex B. Supply SPS/PPS to the decoder in-band or during negotiation. |
+| [VP8][rfc-vp8] | `Vp8Packetizer` takes a raw picture without IVF headers and adds a 15-bit PictureID. | `Vp8Receiver` handles short, long and absent PictureIDs and emits raw VP8 for the decoder. |
 
-A picture is bounded to 2 MiB including Annex B start codes, 1,024 NAL units and 4,096 packets. Supply the decoder's SPS and PPS in-band or through session negotiation. See the [video API][video] for timing and feedback details.
+1. **Receive.** Use one receiver per SSRC. Feed `push_rtp` authenticated, decrypted RTP. Supply elapsed time from one monotonic clock to both `push_rtp` and `poll`.
+2. **Recover.** In-order packets proceed immediately. With regular polling a gap waits up to 32 packets or 30 ms. After damage the receiver waits for an H.264 IDR or VP8 keyframe. When negotiated, `take_pli` returns a rate-limited [Picture Loss Indication](https://www.rfc-editor.org/rfc/rfc4585#section-6.3.1) to send over RTCP.
+3. **Synchronize.** Derive timestamps from capture time with `video_timestamp`. Use `SenderClock` to map audio and video to NTP time from RTCP sender reports when the tracks share a clock and CNAME.
+
+Both formats limit a picture to 2 MiB and 4,096 packets. H.264 counts Annex B start codes and allows up to 1,024 NAL units. See the [video API][video] for timing and feedback details.
 
 ## Watch a stream recover
 
-![At 24 fps, loss at frame 10 interrupts video for 14 frames. The next IDR at frame 24 restores the picture while Opus continues.](https://raw.githubusercontent.com/5060-Solutions/rtp-engine/main/assets/recovery.svg)
+![At 24 fps, loss at frame 10 interrupts video for 14 frames. The next keyframe at frame 24 restores the picture while Opus continues.](https://raw.githubusercontent.com/5060-Solutions/rtp-engine/main/assets/recovery.svg)
 
-The [interop test][interop] runs a five-second 640 × 360 test pattern and a 440 Hz tone over separate loopback UDP sockets. FFmpeg supplies the encoded reference. One receiver gets every packet. A second loses a single FU-A fragment. A third receives repacketized pictures with adjacent packets swapped.
+The [interop test][interop] runs a five-second 640 × 360 test pattern and a 440 Hz tone over separate loopback UDP sockets. FFmpeg supplies separate H.264 and VP8 reference runs, each with concurrent Opus. One receiver gets every packet. A second loses one video fragment. A third receives repacketized pictures with adjacent packets swapped.
 
-| Measured in a local run | Result |
+| Measured for each format | Result |
 | --- | --- |
 | Normal video | All 120 decoded frame hashes matched the reference. |
-| Simulated loss | The fragment was lost at frame 10. All 106 retained frames matched, including the next IDR at frame 24. |
+| Simulated loss | The fragment was lost at frame 10. All 106 retained frames matched, including the next keyframe at frame 24. |
 | Concurrent Opus | All 251 payloads matched byte for byte, including the final padded packet. |
 
-The missing 14 pictures span 583 ms at 24 fps. The test observes the keyframe request locally and waits for the scheduled IDR. A live encoder can respond earlier. End-to-end call latency depends on capture, network and playback conditions.
+The missing 14 pictures span 583 ms at 24 fps. The test observes the keyframe request locally and waits for the scheduled keyframe. A live encoder can respond earlier. End-to-end call latency depends on capture, network and playback conditions.
 
-Run it with `ffmpeg` and `ffprobe` on your path and the libx264 and libopus encoders available. On macOS, set `RTP_TEST_VIDEOTOOLBOX=1` to use hardware H.264 encoding instead.
+Run it with `ffmpeg` and `ffprobe` on your path and the libx264, libvpx and libopus encoders available. On macOS, set `RTP_TEST_VIDEOTOOLBOX=1` to use hardware H.264 encoding instead.
 
 ```sh
 cargo test --locked --no-default-features --features video \
@@ -146,7 +169,7 @@ The repository follows current **stable Rust** and tests the minimum compiler, *
 | `srtp` | Yes | SRTP and SRTCP contexts | Rust |
 | `device` | Yes | CPAL input and output, audio taps | Platform audio libraries |
 | `stream` | No | Headless streams and packet processing, includes `srtp` | Rust |
-| `video` | No | H.264 RTP, RTCP feedback and sender timing | Rust |
+| `video` | No | H.264 and VP8 RTP, RTCP feedback and sender timing | Rust |
 | `audio-proc` | No | Desktop echo cancellation, noise suppression and gain control | C++ toolchain, Meson and Ninja |
 
 **Linux** users building the defaults on Debian or Ubuntu can install `build-essential cmake pkg-config libasound2-dev`. **macOS** users need the Xcode command line tools and CMake. **Windows** users need the MSVC C++ build tools and CMake.
@@ -175,7 +198,7 @@ Start with a [`session.stats()` snapshot][stats]. Comparing counters over a shor
 | Packets arrive but fail authentication | `rx.srtp_auth_failures`, `rx.srtp_replays` | Check the negotiated profile and direction of the keys. |
 | Packets arrive but never decode | `rx.other_payload_type`, `rx.last_other_payload_type`, `rx.decode_failures` | Compare the audio payload map with the peer's SDP. |
 | The far end hears gaps | `tx.mic_gaps`, `tx.late_sends`, `remote` | Compare local capture and send timing with the peer's loss and jitter reports. |
-| Video stalls while audio continues | `H264Receiver::stats()`, `needs_keyframe()` | Check sequence gaps, IDR cadence, SPS/PPS and negotiated feedback. |
+| Video stalls while audio continues | `stats()` and `needs_keyframe()` on the video receiver | Check sequence gaps, keyframe cadence, negotiated feedback and H.264 SPS/PPS. |
 
 ## Development
 
@@ -206,4 +229,8 @@ Choose either the [MIT License](https://github.com/5060-Solutions/rtp-engine/blo
 [processing]: https://docs.rs/rtp-engine/latest/rtp_engine/audio_proc/processor/fn.set_default_config.html
 [audio-example]: https://github.com/5060-Solutions/rtp-engine/blob/main/examples/headless.rs
 [video-example]: https://github.com/5060-Solutions/rtp-engine/blob/main/examples/h264.rs
+[vp8-example]: https://github.com/5060-Solutions/rtp-engine/blob/main/examples/vp8.rs
+[rfc-h264]: https://www.rfc-editor.org/rfc/rfc6184
+[rfc-vp8]: https://www.rfc-editor.org/rfc/rfc7741
+[sizes]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/size
 [interop]: https://github.com/5060-Solutions/rtp-engine/blob/main/tests/ffmpeg_interop.rs
