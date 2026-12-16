@@ -128,7 +128,8 @@ jobs:
         run: |
           cargo run --locked --no-default-features --features stream --example headless
           cargo run --locked --no-default-features --features video --example h264
-      - name: Run H.264 and Opus over loopback
+          cargo run --locked --no-default-features --features video --example vp8
+      - name: Run H.264 and VP8 over loopback with concurrent Opus
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg

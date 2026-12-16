@@ -4,11 +4,12 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["5060 Solutions <josh@5060solutions.com>"]
-description = "RTP and RTCP in Rust for voice and video. Audio codecs, SRTP, headless streams, device sessions and H.264 packetization."
+description = "RTP and RTCP in Rust for voice and video. Audio codecs, SRTP, headless streams, device sessions, H.264 and VP8 packetization."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/5060-Solutions/rtp-engine"
 documentation = "https://docs.rs/rtp-engine"
 readme = "README.md"
+exclude = ["/benchmarks/size/", "/scripts/measure-size.sh"]
 keywords = ["rtp", "rtcp", "voip", "audio", "srtp"]
 categories = ["multimedia::audio", "multimedia::video", "network-programming"]
 
@@ -100,7 +101,7 @@ audio-proc = ["dep:webrtc-audio-processing"]
 # out over a caller-supplied socket, on the caller's task, with no audio
 # device and no threads. For servers carrying many calls.
 stream = ["srtp"]
-# H.264 payloads and RTCP feedback. No camera or native codec dependency.
+# H.264 and VP8 payloads and RTCP feedback. No camera or native codec dependency.
 video = []
 
 [dependencies]
@@ -164,4 +165,8 @@ required-features = ["stream"]
 
 [[example]]
 name = "h264"
+required-features = ["video"]
+
+[[example]]
+name = "vp8"
 required-features = ["video"]

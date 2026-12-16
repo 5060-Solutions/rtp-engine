@@ -1,13 +1,14 @@
 //! # rtp-engine
 //!
-//! Real-time audio and H.264 transport over RTP and RTCP. Applications
+//! Real-time audio, H.264 and VP8 transport over RTP and RTCP. Applications
 //! supply signaling, negotiated media parameters, routing and key exchange.
 //!
 //! - Use [`MediaSession`] with the `device` feature for microphone and
 //!   speaker audio. Reserve a port pair with [`RtpSockets`] before signaling.
 //! - Enable `stream` for a headless `stream::MediaStream` on a Tokio task or
 //!   `stream::StreamCore` with your own clock and packet I/O.
-//! - Enable `video` for H.264 packetization and reassembly in `rtp::video`.
+//! - Enable `video` for H.264 and VP8 packetization and reassembly
+//!   in `rtp::video`.
 //!   The caller supplies the camera, encoder, decoder and display.
 //! - Work with [`codec`], [`rtp`], [`jitter`] and [`resample`] independently
 //!   in any build. For encrypted media, enable `srtp` and supply directional keys.

@@ -1,3 +1,4 @@
+use super::receiver::Assembly;
 use super::{
     MAX_FRAME_BYTES, MAX_NALS, MAX_PACKETS, MAX_PAYLOAD, START, VideoError, check_pt, valid_nal,
 };
@@ -138,5 +139,116 @@ impl H264Packetizer {
         let from = start.ok_or(VideoError::InvalidNal)?;
         nals.push(&data[from..data.len() - zeros]);
         self.packetize(timestamp, &nals)
+    }
+}
+
+/// One complete access unit, ready for a decoder. Codec setup (SPS/PPS)
+/// must arrive in-band or be supplied by the negotiated session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H264Frame {
+    /// Capture time in 90 kHz ticks on this stream's RTP clock.
+    pub timestamp: u32,
+    /// NAL units with four-byte Annex B start codes.
+    pub annex_b: Vec<u8>,
+    /// The picture contains an instantaneous decoder refresh (IDR) slice.
+    pub is_idr: bool,
+}
+
+#[derive(Default)]
+pub(super) struct H264Picture {
+    bytes: Vec<u8>,
+    fragment: Option<(u8, usize)>,
+    nals: usize,
+    idr: bool,
+    slice: bool,
+}
+
+impl H264Picture {
+    fn append(&mut self, data: &[u8]) -> Option<()> {
+        if data.len() > MAX_FRAME_BYTES - self.bytes.len() {
+            return None;
+        }
+        self.bytes.extend_from_slice(data);
+        Some(())
+    }
+    fn start(&mut self, header: u8) -> Option<()> {
+        if self.fragment.is_some() || !valid_nal(header) || self.nals >= MAX_NALS {
+            return None;
+        }
+        self.nals += 1;
+        self.idr |= header & 31 == 5;
+        self.slice |= (1..=5).contains(&(header & 31));
+        self.append(&START)?;
+        self.append(&[header])
+    }
+    fn whole(&mut self, nal: &[u8]) -> Option<()> {
+        if nal.len() < 2 {
+            return None;
+        }
+        self.start(nal[0])?;
+        self.append(&nal[1..])
+    }
+}
+
+impl Assembly for H264Picture {
+    type Frame = H264Frame;
+
+    fn append_payload(&mut self, payload: &[u8]) -> Option<()> {
+        let first = *payload.first()?;
+        if first & 0x80 != 0 {
+            return None;
+        }
+        match first & 31 {
+            1..=23 => self.whole(payload),
+            24 if payload.len() > 1 => {
+                // STAP-A carries a 16-bit length before each complete NAL.
+                let mut rest = &payload[1..];
+                while !rest.is_empty() {
+                    let n = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+                    self.whole(rest.get(2..2 + n)?)?;
+                    rest = &rest[2 + n..];
+                }
+                Some(())
+            }
+            28 if payload.len() >= 2 => {
+                // FU-A may carry an empty fragment (RFC 6184 section 5.8).
+                let start = payload[1] & 128 != 0;
+                let end = payload[1] & 64 != 0;
+                let header = (first & 0xe0) | (payload[1] & 31);
+                if start && end {
+                    return None;
+                }
+                if start {
+                    self.start(header)?;
+                    self.fragment = Some((header, self.bytes.len()));
+                } else if self.fragment.map(|f| f.0) != Some(header) {
+                    return None;
+                }
+                self.append(&payload[2..])?;
+                if end {
+                    // Empty fragments are legal, but a complete NAL cannot
+                    // consist of just its header.
+                    if self.bytes.len() == self.fragment.take()?.1 {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(self, timestamp: u32) -> Option<(H264Frame, bool)> {
+        if self.fragment.is_some() || !self.slice {
+            return None;
+        }
+        Some((
+            H264Frame {
+                timestamp,
+                annex_b: self.bytes,
+                is_idr: self.idr,
+            },
+            self.idr,
+        ))
     }
 }
