@@ -1,7 +1,7 @@
 //! One benchmark process for one batch. No I/O or clock reads in timed loops.
 use rtp_engine::{
     codec::{AudioDecoder, AudioEncoder, PcmuDecoder, PcmuEncoder},
-    rtp::{RtpPacket, parse_rtp},
+    rtp::{RtpHeader, RtpPacket, RtpView, parse_rtp},
 };
 use std::hint::black_box;
 use std::io::{self, Read, Write};
@@ -22,6 +22,14 @@ enum Mode {
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(4).is_some_and(|mode| mode == "reuse") {
+        run::<true>(&args);
+    } else {
+        run::<false>(&args);
+    }
+}
+
+fn run<const REUSE: bool>(args: &[String]) {
     let mode = match args[1].as_str() {
         "send" => Mode::Send,
         "parse" => Mode::Parse,
@@ -69,6 +77,9 @@ fn main() {
     let mut trial = |n: usize| {
         let (mut seq, mut ts) = (SEQ, TS);
         let mut sum: u64 = 0;
+        let mut scratch = [0u8; 1212];
+        let mut payload_buf = Vec::with_capacity(SAMPLES);
+        let pt = if size == SAMPLES { 0 } else { 96 };
         let start = Instant::now();
         for i in 0..n {
             let k = i & (RING - 1);
@@ -76,18 +87,36 @@ fn main() {
             let wire = if mode == Mode::Parse {
                 frames[k]
             } else {
-                let packet = &mut packets[k];
-                packet.header.sequence = seq;
-                packet.header.timestamp = ts;
-                packet.header.marker = k % 16 == 0;
+                let marker = k % 16 == 0;
+                let wire = if REUSE {
+                    // Mirror the C sender: one contiguous source ring, one
+                    // scratch payload for the encoder and one output packet.
+                    let payload = if mode == Mode::Voice {
+                        payload_buf.clear();
+                        encoder.encode(&pcm[k], &mut payload_buf);
+                        &payload_buf[..]
+                    } else {
+                        &frames[k][12..]
+                    };
+                    let mut header = RtpHeader::new(pt, seq, ts, SSRC);
+                    header.marker = marker;
+                    let n = header.write_packet(payload, &mut scratch).unwrap();
+                    black_box(&scratch[..n])
+                } else {
+                    let packet = &mut packets[k];
+                    packet.header.sequence = seq;
+                    packet.header.timestamp = ts;
+                    packet.header.marker = marker;
+                    if mode == Mode::Voice {
+                        packet.payload.clear();
+                        encoder.encode(&pcm[k], &mut packet.payload);
+                    }
+                    encoded = packet.to_bytes();
+                    black_box(encoded.as_slice())
+                };
                 seq = seq.wrapping_add(1);
                 ts = ts.wrapping_add(step);
-                if mode == Mode::Voice {
-                    packet.payload.clear();
-                    encoder.encode(&pcm[k], &mut packet.payload);
-                }
-                encoded = packet.to_bytes();
-                black_box(encoded.as_slice())
+                wire
             };
             if verify {
                 result.extend_from_slice(wire);
@@ -96,19 +125,43 @@ fn main() {
                 sum += u64::from(wire[3]) + u64::from(wire[7]) + u64::from(wire[wire.len() - 1]);
                 continue;
             }
-            let (h, payload) = parse_rtp(black_box(wire)).unwrap();
-            sum += u64::from(h.sequence)
-                + u64::from(h.timestamp)
-                + u64::from(h.ssrc)
-                + u64::from(h.payload_type)
-                + u64::from(h.marker)
+            let (sequence, timestamp, ssrc, pt, marker, payload) = if REUSE {
+                let h = RtpView::parse(black_box(wire)).unwrap();
+                if verify {
+                    result.extend_from_slice(h.header_bytes());
+                    result.extend_from_slice(h.payload);
+                }
+                (
+                    h.sequence,
+                    h.timestamp,
+                    h.ssrc,
+                    h.payload_type,
+                    h.marker,
+                    h.payload,
+                )
+            } else {
+                let (h, payload) = parse_rtp(black_box(wire)).unwrap();
+                if verify {
+                    result.extend_from_slice(&h.to_bytes());
+                    result.extend_from_slice(payload);
+                }
+                (
+                    h.sequence,
+                    h.timestamp,
+                    h.ssrc,
+                    h.payload_type,
+                    h.marker,
+                    payload,
+                )
+            };
+            sum += u64::from(sequence)
+                + u64::from(timestamp)
+                + u64::from(ssrc)
+                + u64::from(pt)
+                + u64::from(marker)
                 + payload.len() as u64
                 + u64::from(payload[0])
                 + u64::from(payload[payload.len() - 1]);
-            if verify {
-                result.extend_from_slice(&h.to_bytes());
-                result.extend_from_slice(payload);
-            }
             if mode == Mode::Voice {
                 decoded.clear();
                 decoder.decode(payload, &mut decoded);

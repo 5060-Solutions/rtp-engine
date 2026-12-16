@@ -32,7 +32,8 @@ for module in ("libpjproject", "gstreamer-rtp-1.0"):
 
 payload = bytes(range(160))
 expected = struct.pack("!BBHII", 0x80, 0, 42, 8000, 7) + payload
-for name in ("rtp-engine", "pjmedia", "gstreamer", "rust-io", "c-io"):
+for name in ("rtp-engine", "pjmedia", "gstreamer", "rust-io", "c-io",
+             "rust-host", "rust-host-static", "pjmedia-static"):
     exe = Path(f"{name}-probe").resolve()
     packet = subprocess.check_output([exe], input=payload)
     if packet != expected:
@@ -54,7 +55,9 @@ for exe in sorted(Path.cwd().glob("*-probe")):
         print("   ", ", ".join(sorted(p.name for p in libs)))
 
 print("Difference from matching I/O control (bytes)")
-for probe, control in (("rtp-engine", "rust-io"), ("pjmedia", "c-io"), ("gstreamer", "c-io")):
+for probe, control in (("rtp-engine", "rust-io"), ("pjmedia", "c-io"),
+                       ("rust-host", "c-io"), ("rust-host-static", "c-io"),
+                       ("pjmedia-static", "c-io"), ("gstreamer", "c-io")):
     exe, shared, sections = sizes[probe]
     base, libs, baseline = sizes[control]
     print(f"{probe:<16} executable {exe-base:+8}, linked {shared-libs:+8}, "
