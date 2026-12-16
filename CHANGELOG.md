@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 - Send microphone audio, keepalives and telephone events in sequence from one `MediaSession` writer. A bounded queue accepts bursts without blocking capture or waiting for the next frame.
 - Stop sending startup silence as soon as microphone packets take over. Muted keepalives continue on their usual schedule.

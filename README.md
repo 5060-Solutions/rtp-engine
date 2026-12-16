@@ -35,7 +35,7 @@ See the source for [encrypted audio][audio-example], [H.264 recovery][video-exam
 
 ```toml
 [dependencies]
-rtp-engine = "0.2"
+rtp-engine = "0.2.4"
 ```
 
 The defaults include audio devices, Opus and SRTP support. For a server, use `rtp-engine = { version = "0.2", default-features = false, features = ["stream"] }`. For H.264 and VP8 transport alone, replace `"stream"` with `"video"`.
@@ -168,6 +168,8 @@ fn start_audio(sockets: RtpSockets, peer: SocketAddr) -> rtp_engine::Result<Medi
 ```
 
 Allocate the pair with `RtpSockets::allocate().await?` inside a Tokio runtime and advertise `sockets.port()`. Keep the returned session for the call. It supports mute, DTMF, tones, audio levels, PCM taps and stereo WAV recording. Obtain consent before tapping or recording audio. Call `session.stop()` on hang-up.
+
+Since **0.2.4**, microphone packets, keepalives and telephone events share one ordered sender. When capture starts, real audio takes over from startup silence. Muting still sends periodic keepalives.
 
 For custom signal processing, attach one `audio_proc::PcmFilter` to each direction with `set_capture_filter` and `set_render_filter`. Both default to off. Capture runs after echo control, render after decoding. Prepare and swap filters on a control thread. Keep the audio callback nonblocking and discard buffered speech on `reset`.
 
