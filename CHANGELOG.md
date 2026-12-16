@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 - Send microphone audio, keepalives and telephone events in sequence from one `MediaSession` writer. A bounded queue accepts bursts without blocking capture or waiting for the next frame.
 - Stop sending startup silence as soon as microphone packets take over. Muted keepalives continue on their usual schedule.
+- On Linux, request 10 ms microphone callbacks when the device supports them. Fall back to the device default if the driver rejects the request. RTP frames keep their negotiated duration.
 
 ## 0.2.3
 
