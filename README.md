@@ -4,7 +4,7 @@
 
 **rtp-engine** carries live audio, H.264 and VP8 video over RTP. Give it a microphone and speaker, drive a server call with 20 ms PCM frames, or work directly with packets. Your application handles signaling, chooses the media route and negotiates codecs and keys.
 
-[Quick start](#quick-start) · [Size comparison](#size-comparison) · [Audio](#audio) · [Video](#video) · [Loss demo](#watch-a-stream-recover) · [Build options](#build-options) · [Troubleshooting](#troubleshooting) · [Upgrade guide](https://github.com/5060-Solutions/rtp-engine/blob/main/CHANGELOG.md)
+[Quick start](#quick-start) · [Size comparison](#size-comparison) · [Performance](#performance) · [Audio](#audio) · [Video](#video) · [Loss demo](#watch-a-stream-recover) · [Build options](#build-options) · [Troubleshooting](#troubleshooting) · [Upgrade guide](https://github.com/5060-Solutions/rtp-engine/blob/main/CHANGELOG.md)
 
 - **Softphone** — [`MediaSession`][session] connects your microphone and speakers to the negotiated media address.
 - **Voice bot or IVR** — [`MediaStream`][stream] sends and receives PCM on a Tokio UDP socket.
@@ -81,7 +81,25 @@ How much code does it take to build one RTP packet? Three small programs read th
 
 **With media enabled**, the standalone rtp-engine examples total 455 KiB for H.264, 455 KiB for VP8, 776 KiB for G.722 over SRTP and 1.01 MiB for Opus over SRTP. The video examples take encoded pictures as input. Audio includes encoding and decoding.
 
-Run `./scripts/measure-size.sh` with Docker. [See the source, exact byte counts and build settings][sizes].
+**Why is PJMEDIA smaller?** The Rust I/O control already weighs 391 KiB before adding RTP. It includes the linked parts of Rust’s standard library and 131 KiB of `libgcc_s`. The C control weighs 66 KiB and uses the system’s glibc. For this fixed packet the executable’s code and initialized data grew by 348 bytes with rtp-engine and 13,508 bytes with PJMEDIA. File alignment hides much of that change.
+
+Run `./scripts/measure-size.sh` with Docker. [See the controls, exact byte counts and build settings][sizes].
+
+## Performance
+
+Time to process one packet or one 20 ms voice frame on a single Linux ARM64 virtual CPU on an Apple M4 Max. Each row shows the median of 93 batch averages. Lower is faster.
+
+| Work | rtp-engine 0.2.0 | PJMEDIA 2.18 |
+| --- | ---: | ---: |
+| Build RTP with 160 payload bytes | 30.82 ns | 8.90 ns |
+| Parse RTP with 160 payload bytes | 17.07 ns | 4.10 ns |
+| Build RTP with 1,200 payload bytes | 38.92 ns | 26.27 ns |
+| Parse RTP with 1,200 payload bytes | 17.08 ns | 4.09 ns |
+| G.711 μ-law encode → RTP → parse → decode | 424.81 ns | 117.33 ns |
+
+PJMEDIA was faster here. It reuses a packet buffer and uses G.711 lookup tables. Rust returns a fresh datagram and computes sample conversions. With a fresh C buffer the short send took 11.77 ns. The voice difference is **0.31 µs per 20 ms frame** before sockets, encryption, device and playback costs.
+
+Run `./scripts/measure-performance.sh` with Docker. The [benchmark][performance] checks wire bytes and decoded samples and reports throughput and p95 batch times.
 
 ## Audio
 
@@ -232,5 +250,6 @@ Choose either the [MIT License](https://github.com/5060-Solutions/rtp-engine/blo
 [vp8-example]: https://github.com/5060-Solutions/rtp-engine/blob/main/examples/vp8.rs
 [rfc-h264]: https://www.rfc-editor.org/rfc/rfc6184
 [rfc-vp8]: https://www.rfc-editor.org/rfc/rfc7741
+[performance]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/throughput
 [sizes]: https://github.com/5060-Solutions/rtp-engine/tree/main/benchmarks/size
 [interop]: https://github.com/5060-Solutions/rtp-engine/blob/main/tests/ffmpeg_interop.rs

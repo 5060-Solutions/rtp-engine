@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/5060-Solutions/rtp-engine"
 documentation = "https://docs.rs/rtp-engine"
 readme = "README.md"
-exclude = ["/benchmarks/size/", "/scripts/measure-size.sh"]
+exclude = ["/benchmarks/", "/scripts/measure-size.sh", "/scripts/measure-performance.sh"]
 keywords = ["rtp", "rtcp", "voip", "audio", "srtp"]
 categories = ["multimedia::audio", "multimedia::video", "network-programming"]
 

@@ -4,10 +4,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates cmake curl git libgstreamer-plugins-base1.0-dev \
     libgstreamer1.0-dev pkg-config python3-minimal && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
-ENV CFLAGS="-Os -ffunction-sections -fdata-sections" \
-    CXXFLAGS="-Os -ffunction-sections -fdata-sections" \
+ARG OPT_LEVEL=s
+ENV CFLAGS="-O${OPT_LEVEL} -ffunction-sections -fdata-sections" \
+    CXXFLAGS="-O${OPT_LEVEL} -ffunction-sections -fdata-sections" \
     LDFLAGS="-Wl,--gc-sections" \
-    CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=fat \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=${OPT_LEVEL} CARGO_PROFILE_RELEASE_LTO=fat \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort \
     CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_BUILD_JOBS=3 CMAKE_BUILD_PARALLEL_LEVEL=3
 RUN curl -fsSL --retry 3 https://codeload.github.com/pjsip/pjproject/tar.gz/refs/tags/2.18 -o pj.tar.gz \
@@ -16,15 +17,31 @@ RUN curl -fsSL --retry 3 https://codeload.github.com/pjsip/pjproject/tar.gz/refs
     && ./configure --disable-sound --disable-video --disable-ssl --disable-sdl --disable-ffmpeg \
     && make dep -j3 && make lib -j3 && make install
 
-FROM toolchain AS probes
-COPY benchmarks/size/*.c benchmarks/size/build-c.sh benchmarks/size/measure.py ./
-RUN sh build-c.sh
+FROM toolchain AS engine
 WORKDIR /work/engine
 COPY Cargo.toml Cargo.lock README.md ./
 COPY src ./src
 COPY examples ./examples
+
+FROM engine AS performance
+ENV CARGO_PROFILE_RELEASE_LTO=off
+COPY benchmarks/throughput/rtp.rs examples/throughput.rs
+RUN cargo build --locked --release --no-default-features --example throughput \
+    && cp target/release/examples/throughput /work/throughput-rust
+WORKDIR /work
+COPY benchmarks/throughput/rtp.c benchmarks/throughput/run.py ./
+RUN cc $CFLAGS $LDFLAGS -Wall -Wextra -Werror -o throughput-pjmedia rtp.c $(pkg-config --static --cflags --libs libpjproject)
+CMD ["python3", "run.py"]
+
+FROM engine AS probes
+WORKDIR /work
+COPY benchmarks/size/*.c benchmarks/size/build-c.sh benchmarks/size/measure.py ./
+RUN sh build-c.sh
+WORKDIR /work/engine
+COPY benchmarks/size/control.rs examples/control.rs
 COPY benchmarks/size/packet.rs examples/packet.rs
-RUN cargo build --locked --release --no-default-features --example packet \
+RUN cargo build --locked --release --no-default-features --example packet --example control \
+    && cp target/release/examples/control /work/rust-io-probe \
     && cp target/release/examples/packet /work/rtp-engine-probe
 RUN cargo build --locked --release --no-default-features --features stream --example headless \
     && cp target/release/examples/headless /work/secure-g722-probe \

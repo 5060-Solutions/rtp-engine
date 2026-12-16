@@ -40,3 +40,18 @@ The audio examples encode and decode synthetic audio over encrypted loopback UDP
 - PJMEDIA links from static archives with sound, video and TLS disabled. The Rust probe links rtp-engine statically with default features disabled. [GstRTPBuffer](https://gstreamer.freedesktop.org/documentation/rtplib/gstrtpbuffer.html) uses Debian's shared GStreamer libraries with plugin discovery disabled.
 - The shared column sums file lengths for the recursive dependencies reported by `ldd`, deduplicated by resolved path. All rows exclude the system `libc6` package, including the loader. The Rust rows include `libgcc_s`. PJMEDIA includes `libuuid`. GStreamer includes GLib, GObject, libgstrtp and their linked dependencies.
 - For a system that already has some of these shared libraries, use the executable column plus only the libraries you would ship. These on-disk counts exclude build tools, distribution packaging and runtime plugins. Application size, memory use, latency and CPU cost require separate measurements.
+
+## Why is PJMEDIA smaller?
+
+A finished tool and the extra bytes added to an existing application answer different questions. The [Rust control](control.rs) and [C control](control.c) keep the same I/O as their respective probes but substitute a fixed header. Both must produce the same 172 reference bytes as the libraries.
+
+| Program | Standalone bytes including linked libraries¹ | Executable text + data | Change in text + data |
+| --- | ---: | ---: | ---: |
+| Rust I/O control | 400,800 | 258,933 | — |
+| Rust with rtp-engine | 400,800 | 259,281 | +348 |
+| C I/O control | 67,600 | 2,636 | — |
+| C with PJMEDIA | 135,728 | 16,144 | +13,508 |
+
+¹ The system glibc baseline is excluded throughout. The Rust control already includes the linked parts of Rust's standard library in the executable and 133,768 bytes of shared `libgcc_s`. The C control uses glibc for stdio. PJMEDIA also brings in 67,736 bytes of `libuuid`. That starting point accounts for most of the standalone difference.
+
+The last column subtracts the matching control's GNU `size` text and initialized data sections. ELF alignment can absorb a small change without changing the file length at all. The fixed header and link-time optimization allow substantial constant folding. These deltas apply only to this one operation. Adding a library to a real app also depends on the code already linked and the features used. The [performance benchmark](../throughput) varies headers and payloads at runtime.
