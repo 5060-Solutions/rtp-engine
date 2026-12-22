@@ -138,12 +138,17 @@ jobs:
   msrv:
     name: Minimum Rust 1.89
     runs-on: ubuntu-latest
+    # Keep the supported compiler separate from Dependabot's action updates.
+    env:
+      RUSTUP_TOOLCHAIN: "1.89.0"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev meson ninja-build
-      - run: cargo +1.89.0 check --locked --all-features
+      - run: cargo check --locked --all-features
 
   clippy:
     name: Clippy
