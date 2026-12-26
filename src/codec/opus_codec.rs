@@ -8,7 +8,7 @@
 //! VoIP defaults to a 32 kbit/s target with in-band FEC requested. SILK and
 //! hybrid packets may include recovery data for the preceding frame.
 //!
-//! The default `opus` backend uses opus1. With `opus-libopus`,
+//! The default `opus` backend uses opura. With `opus-libopus`,
 //! `opusic-c` / `opusic-sys` build the reference library
 //! (1.6) from source on every platform. It was `audiopus`, whose bundled copy
 //! predated what CMake 4 will configure and which linked whatever system
@@ -39,6 +39,7 @@ const EXPECTED_LOSS_PERCENT: u8 = 10;
 const MAX_DECODED_SAMPLES: usize = 5760;
 
 /// Frame lengths Opus accepts at 48 kHz: 2.5, 5, 10, 20, 40 and 60 ms.
+#[cfg(feature = "opus-libopus")]
 const VALID_FRAME_LENGTHS: [usize; 6] = [120, 240, 480, 960, 1920, 2880];
 
 #[cfg(feature = "opus-libopus")]

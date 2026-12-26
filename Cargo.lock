@@ -1073,10 +1073,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "opus1"
-version = "0.3.0"
+name = "opura"
+version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
+checksum = "06d03801685d383d92351626f5fa7349547776be1c6ac29a63741a9e60a4fe4c"
 
 [[package]]
 name = "opusic-c"
@@ -1313,7 +1313,7 @@ dependencies = [
  "hmac",
  "log",
  "memchr",
- "opus1",
+ "opura",
  "opusic-c",
  "proptest",
  "rand",

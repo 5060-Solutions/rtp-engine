@@ -88,7 +88,7 @@ used_underscore_binding = "allow"
 default = ["g711", "opus", "srtp", "device"]
 g711 = []
 opus-libopus = ["dep:opusic-c", "dep:bytemuck"]
-opus = ["dep:opus1"]
+opus = ["dep:opura"]
 srtp = ["dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:subtle", "dep:base64"]
 device = ["dep:cpal"]
 # Acoustic echo cancellation and noise suppression for desktop capture.
@@ -130,7 +130,7 @@ chrono = "0.4"
 
 
 # Opus codec (optional)
-opus1 = { version = "0.3.0", optional = true }
+opura = { version = "=0.2.14", optional = true }
 # Optional reference libopus 1.6, built from source (see codec/opus_codec.rs).
 bytemuck = { version = "1", optional = true }
 opusic-c = { version = "1.6.1", optional = true }

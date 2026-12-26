@@ -1,10 +1,24 @@
 # Rust Opus in rtp-engine
 
-The default `opus` feature uses [opus1 0.3.0](https://github.com/RealEffect/opus1/tree/13eee3ecfd9fc9b6932a4d10a72f1d24d0140627). The optional `opus-libopus` feature selects reference libopus 1.6.1. CI checks that default builds exclude C Opus and tests cross-decoding separately.
+The default `opus` feature pins [opura 0.2.14](https://github.com/ekhodzitsky/opura/tree/91329faeadaf2be206c3e79cca10fb13bc1a0abc). The optional `opus-libopus` feature selects reference libopus 1.6.1. The safe Rust requirement covers the default Opus codec and its adapter. It does not cover the reference build, device drivers or the rest of the application.
+
+## Safe Rust selection, December 26, 2026
+
+Opura forbids unsafe code in its manifest and uses no build script or dependencies. CI compiles its library directly with `-F unsafe-code` because Cargo caps dependency lints. The adapter forbids unsafe code too. The archive SHA-256 was `06d03801685d383d92351626f5fa7349547776be1c6ac29a63741a9e60a4fe4c`. All 161 compared files matched the recorded Git commit, mapping Cargo.toml.orig to Cargo.toml and excluding Cargo-generated metadata, manifest and lockfile. OSV returned no advisories for this version. These checks do not establish security or long-term maintenance. Preserve LICENSE and THIRD_PARTY_NOTICES.md when distributing binaries.
+
+Compiler diagnostics flagged unsafe Rust in all five original candidates below and in mousiki 0.2.1. Source inspection also found unsafe code in soundkit-opus 0.14.0 and ruopus 0.2.0. The safe public encoder in kodecs-opus 0.3.0 lacked our loss and FEC controls. Both opura and oxideav-opus 0.1.3 (registry disabled) exchanged 3,000 packets each way with libopus and produced 960 samples for 300 simulated losses. At 32 kbps the isolated oxideav probe counted 3,288,603 allocations or reallocations per 1,000 pairs. Opura counted 5,000. Opura also passed the engine's mixed-codec tests, including recovery distinct from concealment at 24 and 32 kbps.
+
+One release run using the speech workload below measured the following medians. The separate counting run observed five allocations or reallocations per pair at each rate. This remains an optimization target. Compare multiple runs on devices before release.
+
+| Target kbps | Encode µs | Decode µs | Actual kbps | Mode | SI-SDR dB |
+| ---: | ---: | ---: | ---: | --- | ---: |
+| 16 | 165.3 | 20.8 | 15.97 | hybrid | 6.84 |
+| 24 | 223.5 | 13.7 | 22.85 | SILK | 7.01 |
+| 32 | 248.4 | 25.3 | 31.83 | hybrid | 7.07 |
 
 ## Linked size
 
-On macOS arm64 with stable Rust 1.100.1 the stripped Opus over SRTP example was 1,396,608 bytes with opus1 and 1,054,576 bytes with libopus. Both decoded 20 frames over loopback. This is a linked demo, not an app download. Run from the repository root.
+On macOS arm64 with stable Rust 1.100.1 the stripped Opus over SRTP example was 1,232,416 bytes with opura, 1,396,608 bytes with opus1 and 1,054,576 bytes with libopus. Both decoded 20 frames over loopback. This is a linked demo, not an app download. Run from the repository root.
 
 ```sh
 for opt in s; do
@@ -19,7 +33,7 @@ for opt in s; do
 done
 ```
 
-## Generated speech
+## Historical comparison with opus1
 
 Apple M4 Max, mono 48 kHz, 20 ms packets, complexity 10, voice signal, 10% expected loss and in-band recovery enabled. Each run used one synthesized English voice with 100 warmup and 1,000 measured frames. Times in microseconds are medians across three runs per backend in alternating order. Timing excludes analysis and allocation counting.
 
@@ -32,9 +46,9 @@ Apple M4 Max, mono 48 kHz, 20 ms packets, complexity 10, voice signal, 10% expec
 | 32 | libopus | 142.4 / 159.5 | 13.6 / 15.3 | 31.67 | hybrid | 7.08 |
 | 32 | opus1 | 84.8 / 90.2 | 8.7 / 10.2 | 31.72 | hybrid | 7.06 |
 
-The Rust encoder and decoder made zero observed Rust allocations after warmup at all three rates in the counting run. This excludes initialization, packet loss and mode switches. The counter cannot observe C heap activity. Both encoders signaled redundancy in 874 packets at 24 and 32 kbps and zero at 16 kbps. SI-SDR is an aligned waveform measure. Real devices, burst loss and listening tests are still important.
+The opus1 encoder and decoder made zero observed Rust allocations after warmup at all three rates in the counting run. This excludes initialization, packet loss and mode switches. The counter cannot observe C heap activity. Both encoders signaled redundancy in 874 packets at 24 and 32 kbps and zero at 16 kbps. SI-SDR is an aligned waveform measure. Real devices, burst loss and listening tests are still important.
 
-Run from this directory. Omit the file for generated harmonics or supply your own raw little-endian signed 16-bit mono 48 kHz speech. The probe repeats short clips. Use the same input for both backends.
+Run the current opura and reference benchmarks from this directory. Omit the file for generated harmonics or supply your own raw little-endian signed 16-bit mono 48 kHz speech. The probe repeats short clips. Use the same input for both backends.
 
 ```sh
 cargo run --locked --release --features native -- voice.pcm
@@ -47,7 +61,7 @@ cargo test --manifest-path ../../Cargo.toml --locked --no-default-features \
 
 Before changing the default, measure app builds on each target, check sustained CPU and memory on physical devices, and test live SIP and WebRTC calls with multiple speakers and burst loss.
 
-## Dependency review, December 26, 2026
+## Historical opus1 dependency review, December 26, 2026
 
 The locked opus1 archive SHA-256 was `8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d`. All 186 compared files matched the recorded source revision, including the original manifest, Rust source and COPYING. The comparison excluded Cargo-generated metadata, normalized manifest and lockfile. This confirms consistency with the published source, not the trustworthiness of the authors.
 

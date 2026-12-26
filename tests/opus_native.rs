@@ -1,7 +1,7 @@
 //! Raw Opus RTP payload contract, including cross-decoding with libopus.
 #![cfg(feature = "opus")]
 
-use opus1::{SampleRate, packet};
+use opura::Packet;
 use rtp_engine::codec::{AudioDecoder, AudioEncoder, RustOpusDecoder, RustOpusEncoder};
 
 fn speech(n: usize, len: usize) -> Vec<i16> {
@@ -26,7 +26,10 @@ fn mode_and_duration_follow_the_packet_on_the_wire() {
             assert_eq!(enc.encode(&speech(n, len), &mut buf), len);
             assert_eq!(buf[0], 42);
             let p = &buf[1..];
-            assert_eq!(packet::nb_samples(p, SampleRate::Hz48000).unwrap(), len);
+            assert_eq!(
+                usize::from(Packet::parse(p).unwrap().duration_samples()),
+                len
+            );
             // Decode the TOC independently of the encoder (RFC 6716, table 2).
             let config = p[0] >> 3;
             if len < 480 {
@@ -89,7 +92,10 @@ fn decode_each_others_packets_with_loss() {
             .iter()
             .enumerate()
             .skip(5)
-            .find(|(_, p)| packet::has_lbrr(p).unwrap())
+            // RFC 6716 §4.2.3, one mono 20 ms SILK or hybrid frame.
+            .find(|(_, p)| {
+                p.len() > 1 && p[0] >> 3 < 16 && p[0].trailing_zeros() >= 3 && p[1] & 64 != 0
+            })
             .map(|(i, _)| i);
         // At 16 kb/s both backends may spend the budget on the primary audio.
         if rate >= 24_000 {
