@@ -2,6 +2,25 @@
 
 A published, stable GitHub release in [5060-Solutions/rtp-engine](https://github.com/5060-Solutions/rtp-engine/releases) triggers [the publishing workflow](.github/workflows/publish.yml). A branch push, a tag alone, a draft, a prerelease or an application release does not publish this crate.
 
+## Resolve the Opus dependency before tagging
+
+The FEC branch uses a Git revision. Cargo removes Git sources when publishing.
+The upstream 0.3.0 package lacks the FEC controls, so substituting that version
+would break consumers. Keep the pin for application builds until a compatible
+registry release exists.
+
+Prefer a compatible upstream release. To evaluate a separately named fork,
+run `python3 scripts/stage-opus.py "$(mktemp -d)/rtp-engine-opus"` with Python
+3.11 or newer. This exports the pinned library, README and BSD license, runs
+the doctests and verifies a local package. It never uploads anything. The
+package name and version are candidates only.
+
+If the fork is approved and published, replace the Git dependency with
+`kodecs-opus = { package = "rtp-engine-opus", version = "=0.3.0", optional = true }`
+using the actual released version. Update CI's package name checks and remove
+the staging step. Regenerate the lockfile, rerun both Opus backends, and verify
+`cargo package --locked` from a clean checkout before tagging.
+
 ## Prepare the version
 
 1. Review the public API and pick the next version. Before 1.0, increase the minor version for breaking changes. Update the package version in Cargo.toml, the root entry in Cargo.lock, the README examples and the changelog.

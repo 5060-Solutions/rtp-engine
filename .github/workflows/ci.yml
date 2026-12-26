@@ -143,6 +143,8 @@ jobs:
           cargo test --locked --no-default-features --features stream,opus
           cargo test --locked --no-default-features --features stream,opus-libopus --test stream
           cargo test --locked --no-default-features --features opus-libopus,opus --test opus_native
+      - name: Verify the standalone Opus release candidate
+        run: python3 scripts/stage-opus.py "$RUNNER_TEMP/rtp-engine-opus"
       - name: Run the README examples
         run: |
           cargo run --locked --no-default-features --features stream --example headless
