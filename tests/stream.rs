@@ -118,7 +118,7 @@ async fn stream_round_trip_g722() {
     round_trip(CodecType::G722, false).await;
 }
 
-#[cfg(feature = "opus")]
+#[cfg(any(feature = "opus-libopus", feature = "opus"))]
 #[tokio::test]
 async fn stream_round_trip_opus_srtp() {
     round_trip(CodecType::Opus, true).await;
@@ -690,7 +690,7 @@ fn reused_annex_b_suppression_matches_each_owned_packet() {
     assert!(silent > 40);
 }
 
-#[cfg(feature = "opus")]
+#[cfg(any(feature = "opus-libopus", feature = "opus"))]
 #[test]
 fn opus_complexity_is_explicit_and_does_not_reset_the_clock() {
     use rtp_engine::{codec::create_decoder, rtp::RtpView, stream::DatagramBatch};
@@ -751,4 +751,60 @@ fn in_place_ingest_authenticates_before_decryption_and_counts_wire_bytes() {
     assert_eq!(core.stats().jitter.packets_received, 1);
     assert_eq!(core.stats().dropped_replayed, 1);
     assert_eq!(core.stats().dropped_unauthenticated, 1);
+}
+
+#[cfg(any(feature = "opus", feature = "opus-libopus"))]
+#[test]
+fn opus_srtp_keeps_playout_cadence_through_reordering_and_burst_loss() {
+    let (a, b) = srtp_pairs();
+    let mut config = StreamConfig::new(CodecType::Opus, PEER);
+    config.jitter = JitterMode::Fixed { delay_ms: 60 };
+    let mut tx = StreamCore::new(config.clone(), Some(a)).unwrap();
+    let mut rx = StreamCore::new(config, Some(b)).unwrap();
+    let packets: Vec<_> = (0..60)
+        .map(|n| {
+            tx.packetize(&tone(960, 48_000, 220., n * 960))
+                .unwrap()
+                .remove(0)
+        })
+        .collect();
+    let start = Instant::now();
+    for tick in 0..63 {
+        let now = start + Duration::from_millis(tick * 20);
+        // Swap two adjacent arrivals, lose one packet and then a three-frame burst.
+        let index = match tick {
+            6 => 7,
+            7 => 6,
+            n => n,
+        };
+        if index < 60 && !matches!(index, 13 | 30..=32) {
+            rx.ingest(&packets[index as usize], PEER, now).unwrap();
+        }
+        let frames: Vec<_> = rx
+            .playout(now)
+            .into_iter()
+            .filter_map(|event| match event {
+                StreamEvent::Frame(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        if tick < 3 {
+            assert_eq!(frames.len(), 0);
+            continue;
+        }
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.pcm.len(), 960);
+        let lost = matches!(tick - 3, 13 | 30..=32);
+        assert_eq!(
+            frame.kind,
+            if lost {
+                FrameKind::Concealed
+            } else {
+                FrameKind::Received
+            }
+        );
+        assert!(frame.pcm.iter().any(|x| x.unsigned_abs() > 10));
+    }
+    assert_eq!(rx.stats().jitter.packets_lost, 4);
 }

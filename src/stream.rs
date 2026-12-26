@@ -571,11 +571,11 @@ impl StreamCore {
         Ok(())
     }
 
-    /// Set libopus encoding complexity for the next frame. Lower levels
+    /// Set Opus encoding complexity for the next frame. Lower levels
     /// may trade quality for CPU time. The negotiated clock and bitrate,
     /// FEC configuration and encoder history are preserved. This returns
     /// an error for levels above 10 or a stream using a different codec.
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     pub fn set_opus_complexity(&mut self, level: u8) -> Result<()> {
         self.encoder.set_opus_complexity(level)
     }

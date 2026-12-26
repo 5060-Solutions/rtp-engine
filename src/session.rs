@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::ports::RtpSockets;
 use crate::recorder::{CallRecorder, RecorderHandle};
 #[cfg(feature = "device")]
-use crate::resample::{StreamResampler, f32_to_i16, i16_to_f32, resample_linear};
+use crate::resample::{StreamResampler, pcm_sample, resample_linear};
 use crate::rtp::RtpHeader;
 #[cfg(feature = "device")]
 use crate::rtp::RtpView;
@@ -1174,8 +1174,8 @@ fn run_audio_tx(
     )));
 
     // Resampled PCM waiting to be encoded. The resampler's output length can
-    // differ from the packet size by a sample either way, and both libopus
-    // and G.729 want exactly one packet's worth per call: libopus refuses
+    // differ from the packet size by a sample either way, and both Opus
+    // and G.729 want exactly one packet's worth per call: Opus refuses
     // any other length and G.729 drops the remainder. This buffer absorbs
     // the drift so every encode sees exactly `samples_per_frame` samples.
     let pending_pcm: Arc<std::sync::Mutex<Vec<i16>>> = Arc::new(std::sync::Mutex::new(
@@ -1200,6 +1200,8 @@ fn run_audio_tx(
         let cb_pending = pending_pcm.clone();
         let cb_tap = tap.clone();
         let mut mic_packet_count = 0_u64;
+        let mut converted = Vec::with_capacity(samples_per_frame + 64);
+        let mut pcm = Vec::with_capacity(samples_per_frame);
 
         // Echo cancellation and noise suppression, if the host enabled them. Owned
         // by this callback: it holds the framing remainder, so it cannot be shared.
@@ -1265,7 +1267,7 @@ fn run_audio_tx(
                 buffer.extend_from_slice(data);
 
                 while buffer.len() >= native_samples_per_frame {
-                    let chunk: Vec<f32> = buffer.drain(..native_samples_per_frame).collect();
+                    let chunk = &buffer[..native_samples_per_frame];
 
                     // Calculate audio level (RMS) and store for level meter
                     let rms: f32 =
@@ -1273,19 +1275,26 @@ fn run_audio_tx(
                     tx_level.store(rms.to_bits(), Ordering::Relaxed);
 
                     // Use persistent streaming resampler for glitch-free audio
-                    let resampled = match cb_resampler.lock() {
-                        Ok(mut r) => r.process(&chunk),
-                        Err(_) => resample_linear(&chunk, native_rate, codec_rate),
+                    let resampled = if native_rate == codec_rate {
+                        chunk
+                    } else {
+                        match cb_resampler.lock() {
+                            Ok(mut r) => r.process_into(chunk, &mut converted),
+                            Err(_) => converted = resample_linear(chunk, native_rate, codec_rate),
+                        }
+                        &converted
                     };
-                    let mut pending = match cb_pending.lock() {
-                        Ok(p) => p,
-                        Err(_) => continue,
+                    let Ok(mut pending) = cb_pending.lock() else {
+                        buffer.drain(..native_samples_per_frame);
+                        continue;
                     };
-                    pending.extend(f32_to_i16(&resampled));
+                    pending.extend(resampled.iter().copied().map(pcm_sample));
+                    buffer.drain(..native_samples_per_frame);
 
                     // Send exactly one packet's worth of samples per encode.
                     while pending.len() >= samples_per_frame {
-                        let mut pcm: Vec<i16> = pending.drain(..samples_per_frame).collect();
+                        pcm.clear();
+                        pcm.extend(pending.drain(..samples_per_frame));
 
                         filter.process(&mut pcm, codec_rate, samples_per_frame);
 
@@ -1697,6 +1706,9 @@ fn run_audio_rx(
         // 8 kHz, 960 for Opus); a pass-through when the device already runs
         // at the codec rate.
         let mut rx_resampler = StreamResampler::new(codec_rate, native_rate, samples_per_packet);
+        let mut pcm = Vec::with_capacity(samples_per_packet);
+        let mut f32_samples = Vec::with_capacity(samples_per_packet);
+        let mut converted = Vec::new();
 
         loop {
             if !running.load(Ordering::Relaxed) {
@@ -1786,7 +1798,7 @@ fn run_audio_rx(
 
                 // Playout timer: pop from jitter buffer every 20ms
                 _ = playout_interval.tick() => {
-                    let mut pcm = Vec::with_capacity(samples_per_packet);
+                    pcm.clear();
                     if let Some(pkt) = jitter_buf.pop() {
                         // Decode the payload (empty payload = loss concealment)
                         if pkt.payload.is_empty() {
@@ -1839,7 +1851,8 @@ fn run_audio_rx(
                                 rec.add_samples(&pcm);
                             }
 
-                        let f32_samples = i16_to_f32(&pcm);
+                        f32_samples.clear();
+                        f32_samples.extend(pcm.iter().map(|&s| f32::from(s) / 32768.0));
                         // Calculate RX audio level (RMS) for level meter
                         if !f32_samples.is_empty() {
                             let rms: f32 = (f32_samples.iter().map(|s| s * s).sum::<f32>()
@@ -1847,7 +1860,12 @@ fn run_audio_rx(
                                 .sqrt();
                             rx_level.store(rms.to_bits(), Ordering::Relaxed);
                         }
-                        let resampled = rx_resampler.process(&f32_samples);
+                        let resampled = if native_rate == codec_rate {
+                            &f32_samples
+                        } else {
+                            rx_resampler.process_into(&f32_samples, &mut converted);
+                            &converted
+                        };
 
                         if let Ok(mut buffer) = sample_buffer.lock() {
                             if buffer.len() + resampled.len() > max_buffer_samples {
@@ -2229,7 +2247,7 @@ mod tests {
     /// Opus runs a 48 kHz RTP clock: its timestamp advances 960 ticks per
     /// 20 ms frame, not the 160 of an 8 kHz codec. The TX path and the RX
     /// jitter buffer both read these.
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     #[test]
     fn opus_uses_a_48khz_rtp_clock() {
         assert_eq!(CodecType::Opus.clock_rate(), 48000);
@@ -2718,7 +2736,7 @@ mod tone_tx_tests {
         assert_tone_heard(CodecType::G722);
     }
 
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     #[test]
     fn the_tone_reaches_the_far_end_on_opus_under_srtp() {
         assert_tone_heard(CodecType::Opus);

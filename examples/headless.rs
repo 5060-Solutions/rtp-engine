@@ -1,7 +1,7 @@
 //! Send generated, encrypted audio over loopback. No account or devices.
 //!
 //! Run with `cargo run --no-default-features --features stream --example headless`.
-//! Add `,opus` to the feature list to exercise Opus instead of G.722.
+//! Add `,opus` or `,opus-libopus` to the feature list to exercise Opus instead of G.722.
 
 use rtp_engine::{
     CodecType, SrtpContext,
@@ -12,9 +12,9 @@ use tokio::{net::UdpSocket, time};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     let codec = CodecType::Opus;
-    #[cfg(not(feature = "opus"))]
+    #[cfg(not(any(feature = "opus-libopus", feature = "opus")))]
     let codec = CodecType::G722;
 
     let a = UdpSocket::bind("127.0.0.1:0").await?;

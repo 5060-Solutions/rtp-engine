@@ -72,6 +72,10 @@ jobs:
         run: ./scripts/fetch-g729-vectors.sh
         env:
           G729_TEST_VECTORS: ${{ github.workspace }}/.g729-vectors
+      # --all-features selects the explicit libopus fallback. Exercise the
+      # shipping Rust factory on each OS before compiling the reference codec.
+      - name: Test Rust Opus with encrypted audio
+        run: cargo test --locked --features stream --test stream --test opus_native -- --test-threads=1
       # --all-features turns on audio-proc, so this actually runs the echo
       # canceller on every platform rather than only proving it links.
       #
@@ -124,6 +128,17 @@ jobs:
           cargo check --locked --no-default-features --features g711
           cargo test --locked --no-default-features --features video
           cargo test --locked --no-default-features --features stream --test stream
+      - name: Verify native Opus alone and against libopus
+        run: |
+          cargo tree --locked -e normal,build --prefix none > "$RUNNER_TEMP/engine-deps"
+          grep -q '^opus-pure ' "$RUNNER_TEMP/engine-deps"
+          if grep -E '^(opusic-c|opusic-sys|audiopus_sys|opus-sys) ' "$RUNNER_TEMP/engine-deps"; then
+            echo "Default build unexpectedly includes a C Opus dependency"
+            exit 1
+          fi
+          cargo test --locked --no-default-features --features stream,opus
+          cargo test --locked --no-default-features --features stream,opus-libopus --test stream
+          cargo test --locked --no-default-features --features opus-libopus,opus --test opus_native
       - name: Run the README examples
         run: |
           cargo run --locked --no-default-features --features stream --example headless

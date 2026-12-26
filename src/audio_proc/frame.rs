@@ -101,6 +101,27 @@ impl FrameAccumulator {
         }
     }
 
+    /// Feed the echo reference directly when the device supplies whole frames.
+    /// Only the fragment straddling a callback boundary needs storage.
+    #[cfg(any(feature = "audio-proc", test))]
+    pub(crate) fn analyze(&mut self, mut input: &[f32], mut visit: impl FnMut(&[f32])) {
+        if !self.pending.is_empty() {
+            let take = input.len().min(self.frame_len - self.pending.len());
+            self.pending.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.pending.len() < self.frame_len {
+                return;
+            }
+            visit(&self.pending);
+            self.pending.clear();
+        }
+        let mut frames = input.chunks_exact(self.frame_len);
+        for frame in &mut frames {
+            visit(frame);
+        }
+        self.pending.extend_from_slice(frames.remainder());
+    }
+
     /// Drop anything held back.
     ///
     /// For a call teardown or a device change, where carrying a partial frame
@@ -119,6 +140,26 @@ mod tests {
         let mut out = Vec::new();
         acc.push(input, &mut out, |_| {});
         out
+    }
+
+    #[test]
+    fn render_preserves_samples_across_irregular_callbacks() {
+        let mut acc = FrameAccumulator::new(48000).unwrap();
+        let samples: Vec<_> = (0..2407).map(|n| n as f32).collect();
+        let mut heard = Vec::new();
+        for chunk in samples.chunks(731) {
+            acc.analyze(chunk, |frame| {
+                assert_eq!(frame.len(), 480);
+                heard.extend_from_slice(frame);
+            });
+        }
+        assert_eq!(heard, samples[..2400]);
+        assert_eq!(acc.pending_len(), 7);
+        acc.reset();
+        acc.analyze(&samples[..960], |frame| {
+            assert!(samples.as_ptr_range().contains(&frame.as_ptr()));
+        });
+        assert_eq!(acc.pending_len(), 0);
     }
 
     #[test]

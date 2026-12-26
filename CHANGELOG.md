@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Reuse buffers for desktop capture, playout and streaming sample-rate conversion. Use `StreamResampler::process_into` to reuse output across calls.
+- Switch the default `opus` feature to Rust with a wideband speech profile and cross-decoding tests. Enable `opus-libopus` to retain the C reference library.
+- Feed complete speaker frames directly to the echo canceller. Only partial frames need buffering.
+- Add `OpusEncoder::with_bitrate` for setting the target speech bitrate.
+
 ## 0.2.4
 
 - Send microphone audio, keepalives and telephone events in sequence from one `MediaSession` writer. A bounded queue accepts bursts without blocking capture or waiting for the next frame.

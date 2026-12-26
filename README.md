@@ -29,7 +29,7 @@ cargo run --locked --no-default-features --features video --example h264
 cargo run --locked --no-default-features --features video --example vp8
 ```
 
-See the source for [encrypted audio][audio-example], [H.264 recovery][video-example] and [VP8 reassembly][vp8-example]. To try Opus, install [the native build tools](#build-options) and run the audio example with `--features stream,opus`.
+See the source for [encrypted audio][audio-example], [H.264 recovery][video-example] and [VP8 reassembly][vp8-example]. To try Rust Opus over SRTP, run the audio example with `--no-default-features --features stream,opus`.
 
 ### Add it to your project
 
@@ -83,7 +83,7 @@ Each program reads 160 encoded PCMU bytes and emits the same 172-byte packet. Th
 
 **Where do the bytes go?** The Rust CLI already totals 391 KiB with a fixed header and no RTP library. Replacing the fixed header with rtp-engine adds 284 bytes of executable text and initialized data in this build. A native host can link the Rust header writer without pulling in Rust’s command-line startup and I/O.
 
-The standalone **media demos** total 455 KiB for H.264, 455 KiB for VP8, 776 KiB for G.722 over SRTP and 1.01 MiB for Opus over SRTP. The video demos take encoded pictures as input. A full softphone also includes signaling, device access, UI and codecs.
+The standalone **media demos** total 455 KiB for H.264, 455 KiB for VP8, 776 KiB for G.722 over SRTP and 1.01 MiB for the earlier libopus build over SRTP. The video demos take encoded pictures as input. A full softphone also includes signaling, device access, UI and codecs.
 
 Run `./scripts/measure-size.sh` with Docker. [See the controls, exact byte counts and build settings][sizes].
 
@@ -139,7 +139,7 @@ The [codec benchmark][codecs] compares 0.2.1 with 0.2.2 on identical inputs. Aud
 
 ¹ Median time across 93 batches per case on one Linux ARM64 virtual CPU. Allocations count Rust allocation and reallocation calls after warm-up. G.729 DTX includes silent frames. [See the owned API, SRTP, p95, raw samples and CPU settings][codecs].
 
-**Default Opus time was essentially unchanged.** The reusable path avoided five Rust allocations per frame in this test. Use `StreamCore::set_opus_complexity` to trade encoder effort for CPU time. The range is 0 through 10. Lower settings can change the sound. The engine keeps the libopus default unless you choose a level.
+**These earlier Opus timings used libopus.** See [Rust Opus measurements](benchmarks/opus/README.md) for the current backend. The reusable path avoided five Rust allocations per frame in this test. Use `StreamCore::set_opus_complexity` to trade encoder effort for CPU time. The range is 0 through 10. Lower settings can change the sound. The Rust encoder starts at complexity 10.
 
 ## Audio
 
@@ -233,14 +233,27 @@ The repository follows current **stable Rust** and tests the minimum compiler, *
 | --- | :---: | --- | --- |
 | Core | Always | RTP, RTCP, G.711, G.722, G.729, resampling, jitter buffering and STUN helpers | Rust |
 | `g711` | Yes | Compatibility flag. G.711 remains available with defaults disabled. | Rust |
-| `opus` | Yes | libopus built from source through `opusic-c` | CMake and a C compiler |
+| `opus` | Yes | Rust Opus via `opus-pure`, including SILK, hybrid and CELT | Rust |
+| `opus-libopus` | No | Reference libopus built through `opusic-c` | CMake and a C compiler |
 | `srtp` | Yes | SRTP and SRTCP contexts | Rust |
 | `device` | Yes | CPAL input and output, audio taps | Platform audio libraries |
 | `stream` | No | Headless streams and packet processing, includes `srtp` | Rust |
 | `video` | No | H.264 and VP8 RTP, RTCP feedback and sender timing | Rust |
 | `audio-proc` | No | Desktop echo cancellation, noise suppression and gain control | C++ toolchain, Meson and Ninja |
 
-**Linux** users building the defaults on Debian or Ubuntu can install `build-essential cmake pkg-config libasound2-dev`. **macOS** users need the Xcode command line tools and CMake. **Windows** users need the MSVC C++ build tools and CMake.
+### Opus backends
+
+```sh
+cargo run --locked --no-default-features --features stream,opus --example headless
+```
+
+The default `opus` feature uses Rust for `OpusEncoder`, `OpusDecoder` and the stream factories. No C toolchain is needed for this codec. Enable `opus-libopus` to use the reference library instead. Cargo unifies features across dependencies, so an explicit `opus-libopus` request takes precedence when both are enabled. In that case the Rust types remain accessible as `codec::RustOpusEncoder` and `codec::RustOpusDecoder`.
+
+Both backends target 32 kbps mono by default. Use `with_bitrate(bps)` for a different target or `RustOpusEncoder::wideband_speech()` for a 16 kbps wideband speech profile. SILK runs inside standard Opus with the same 48 kHz RTP clock. The speech profile produced SILK at 10–60 ms in our tests. Frames shorter than 10 ms use CELT. In-band recovery depends on the encoder's bit budget and speech activity.
+
+See the [size, speed and recovery measurements](benchmarks/opus/README.md) before choosing a backend.
+
+**Linux** users building the defaults on Debian or Ubuntu can install `build-essential pkg-config libasound2-dev`. **macOS** users need the Xcode command line tools. **Windows** users need the MSVC C++ build tools.
 
 <details>
 <summary><strong>Enabling desktop voice processing</strong></summary>

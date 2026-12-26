@@ -8,7 +8,7 @@
 //!
 //! For one-shot resampling, use `resample_linear`.
 
-use audioadapter_buffers::direct::SequentialSliceOfVecs;
+use audioadapter_buffers::direct::{SequentialSlice, SequentialSliceOfVecs};
 use rubato::{Async, FixedAsync, PolynomialDegree, Resampler};
 
 /// Resample audio from one sample rate to another using high-quality FFT interpolation.
@@ -129,14 +129,11 @@ pub fn resample_linear_i16(input: &[i16], from_rate: u32, to_rate: u32) -> Vec<i
 
 /// Convert f32 samples (-1.0 to 1.0) to i16 samples with proper clamping.
 pub fn f32_to_i16(input: &[f32]) -> Vec<i16> {
-    input
-        .iter()
-        .map(|&s| {
-            // Clamp to [-1.0, 1.0] range before conversion
-            let clamped = s.clamp(-1.0, 1.0);
-            (clamped * 32767.0) as i16
-        })
-        .collect()
+    input.iter().copied().map(pcm_sample).collect()
+}
+
+pub(crate) fn pcm_sample(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
 /// Convert i16 samples to f32 samples (-1.0 to 1.0).
@@ -192,60 +189,38 @@ impl StreamResampler {
     /// Handles variable-length input by buffering remainders internally.
     /// State is preserved between calls for continuous interpolation.
     pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
-        if self.from_rate == self.to_rate || input.is_empty() {
-            return input.to_vec();
-        }
-
-        // Append to remainder from previous call
-        self.remainder.extend_from_slice(input);
-
         let mut output = Vec::new();
-
-        // Process full chunks
-        while self.remainder.len() >= self.chunk_size {
-            let chunk: Vec<f32> = self.remainder.drain(..self.chunk_size).collect();
-            match self.process_chunk(&chunk) {
-                Ok(resampled) => output.extend(resampled),
-                Err(_) => {
-                    // Fallback to simple linear for this chunk
-                    output.extend(resample_linear_simple(&chunk, self.from_rate, self.to_rate));
-                }
-            }
-        }
-
+        self.process_into(input, &mut output);
         output
     }
 
-    /// Flush any remaining samples (call when stream ends).
-    pub fn flush(&mut self) -> Vec<f32> {
-        if self.remainder.is_empty() {
-            return Vec::new();
+    /// Replace the contents of a reusable output buffer. Incomplete input
+    /// chunks carry over to the next call, just as in [Self::process].
+    pub fn process_into(&mut self, input: &[f32], output: &mut Vec<f32>) {
+        output.clear();
+        if self.from_rate == self.to_rate {
+            output.extend_from_slice(input);
+            return;
         }
-        let remaining = std::mem::take(&mut self.remainder);
-        resample_linear_simple(&remaining, self.from_rate, self.to_rate)
-    }
-
-    fn process_chunk(&mut self, chunk: &[f32]) -> Result<Vec<f32>, String> {
-        let ratio = self.to_rate as f64 / self.from_rate as f64;
-        let expected_output_len = ((chunk.len() as f64) * ratio).ceil() as usize;
-        let buffer_len = expected_output_len + 64;
-
-        let input_vec = vec![chunk.to_vec()];
-        let input_adapter = SequentialSliceOfVecs::new(&input_vec, 1, chunk.len())
-            .map_err(|e| format!("Input adapter error: {}", e))?;
-
-        let mut output_vec = vec![vec![0.0f32; buffer_len]];
-        let mut output_adapter = SequentialSliceOfVecs::new_mut(&mut output_vec, 1, buffer_len)
-            .map_err(|e| format!("Output adapter error: {}", e))?;
-
-        let (_, frames_written) = self
-            .resampler
-            .process_into_buffer(&input_adapter, &mut output_adapter, None)
-            .map_err(|e| format!("Resample error: {:?}", e))?;
-
-        let mut result = output_vec.into_iter().next().unwrap_or_default();
-        result.truncate(frames_written);
-        Ok(result)
+        self.remainder.extend_from_slice(input);
+        let mut chunks = self.remainder.chunks_exact(self.chunk_size);
+        let capacity = self.resampler.output_frames_max();
+        for chunk in &mut chunks {
+            let start = output.len();
+            output.resize(start + capacity, 0.0);
+            let source =
+                SequentialSlice::new(chunk, 1, self.chunk_size).expect("one full input chunk");
+            let mut dest = SequentialSlice::new_mut(&mut output[start..], 1, capacity)
+                .expect("space for one output chunk");
+            if let Ok((_, written)) = self.resampler.process_into_buffer(&source, &mut dest, None) {
+                output.truncate(start + written);
+            } else {
+                output.truncate(start);
+                output.extend(resample_linear_simple(chunk, self.from_rate, self.to_rate));
+            }
+        }
+        let consumed = self.remainder.len() - chunks.remainder().len();
+        self.remainder.drain(..consumed);
     }
 }
 
@@ -263,6 +238,35 @@ impl std::fmt::Debug for StreamResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusable_output_handles_partial_and_multiple_frames() {
+        for (from, to) in [(48000, 48000), (48000, 8000), (8000, 48000), (44100, 48000)] {
+            let n = (from / 50) as usize;
+            let signal: Vec<_> = (0..5 * n).map(|i| (i as f32 * 0.01).sin()).collect();
+            let mut reference = StreamResampler::new(from, to, n);
+            let expected: Vec<_> = signal
+                .chunks(n)
+                .flat_map(|x| reference.process(x))
+                .collect();
+            let mut stream = StreamResampler::new(from, to, n);
+            let mut out = vec![1.0; expected.len() + 512];
+            let ptr = out.as_ptr();
+            let mut actual = Vec::new();
+            for input in [
+                &signal[..n / 2],
+                &[],
+                &signal[n / 2..=3 * n],
+                &signal[3 * n + 1..],
+            ] {
+                stream.process_into(input, &mut out);
+                assert_eq!(out.as_ptr(), ptr);
+                actual.extend_from_slice(&out);
+            }
+            assert!(actual.len() >= (to / 12) as usize);
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn test_resample_upsample() {

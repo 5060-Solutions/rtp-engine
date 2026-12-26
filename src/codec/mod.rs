@@ -39,15 +39,17 @@ mod g711;
 mod g722;
 mod g729;
 
-#[cfg(feature = "opus")]
+#[cfg(any(feature = "opus-libopus", feature = "opus"))]
 mod opus_codec;
 
 pub use g711::{PcmaDecoder, PcmaEncoder, PcmuDecoder, PcmuEncoder};
 pub use g722::{G722Decoder, G722Encoder};
 pub use g729::{G729Decoder, G729Encoder};
 
-#[cfg(feature = "opus")]
+#[cfg(any(feature = "opus-libopus", feature = "opus"))]
 pub use opus_codec::{OpusDecoder, OpusEncoder};
+#[cfg(feature = "opus")]
+pub use opus_codec::{RustOpusDecoder, RustOpusEncoder};
 
 use crate::error::Result;
 
@@ -66,7 +68,7 @@ pub enum CodecType {
     /// G.722 - RTP payload type 9, 64kbps, 16 kHz audio on an 8 kHz RTP clock
     G722,
     /// Opus - RTP payload type 111 (dynamic), variable bitrate
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     Opus,
 }
 
@@ -78,7 +80,7 @@ impl CodecType {
             Self::Pcma => 8,
             Self::G729 => 18,
             Self::G722 => 9,
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             Self::Opus => 111,
         }
     }
@@ -90,7 +92,7 @@ impl CodecType {
             Self::Pcma => "PCMA",
             Self::G729 => "G729",
             Self::G722 => "G722",
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             Self::Opus => "opus",
         }
     }
@@ -104,7 +106,7 @@ impl CodecType {
         match self {
             // RFC 3551 §4.5.2: G.722's RTP clock is 8000 though its audio is 16 kHz.
             Self::Pcmu | Self::Pcma | Self::G729 | Self::G722 => 8000,
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             Self::Opus => 48000,
         }
     }
@@ -118,7 +120,7 @@ impl CodecType {
         match self {
             Self::Pcmu | Self::Pcma | Self::G729 => 8000,
             Self::G722 => 16000,
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             Self::Opus => 48000,
         }
     }
@@ -130,7 +132,7 @@ impl CodecType {
     ///
     /// Every codec is packetized at 20 ms: 160 samples for the 8 kHz codecs
     /// (two 10 ms G.729 frames), 960 for Opus. This is the exact length the
-    /// encoder must be handed per packet — libopus rejects any other length
+    /// encoder must be handed per packet — Opus rejects any other length
     /// and G.729 silently drops a partial frame.
     pub fn pcm_samples_per_packet(&self) -> usize {
         (self.pcm_rate() * Self::PACKET_DURATION_MS / 1000) as usize
@@ -146,7 +148,7 @@ impl CodecType {
     pub fn channels(&self) -> u8 {
         match self {
             Self::Pcmu | Self::Pcma | Self::G729 | Self::G722 => 1,
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             Self::Opus => 1, // We use mono for VoIP
         }
     }
@@ -172,7 +174,7 @@ impl CodecType {
         match self {
             Self::Pcmu | Self::Pcma | Self::G722 => 64,
             Self::G729 => 8,
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             Self::Opus => 32, // Typical for voice
         }
     }
@@ -184,7 +186,7 @@ impl CodecType {
             8 => Some(Self::Pcma),
             18 => Some(Self::G729),
             9 => Some(Self::G722),
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             111 => Some(Self::Opus),
             _ => None,
         }
@@ -197,7 +199,7 @@ impl CodecType {
             "PCMA" | "G711A" => Some(Self::Pcma),
             "G729" | "G.729" | "G729A" | "G.729A" | "G729B" | "G.729B" => Some(Self::G729),
             "G722" | "G.722" => Some(Self::G722),
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus-libopus", feature = "opus"))]
             "OPUS" => Some(Self::Opus),
             _ => None,
         }
@@ -207,7 +209,7 @@ impl CodecType {
     pub fn all() -> Vec<Self> {
         let mut codecs = vec![Self::Pcmu, Self::Pcma, Self::G729];
         codecs.push(Self::G722);
-        #[cfg(feature = "opus")]
+        #[cfg(any(feature = "opus-libopus", feature = "opus"))]
         codecs.push(Self::Opus);
         codecs
     }
@@ -267,10 +269,10 @@ pub trait AudioEncoder: Send {
         false
     }
 
-    /// Choose libopus encoder complexity from 0 to 10. Lower settings
-    /// reduce CPU use and can change quality. The default stays with libopus.
+    /// Choose Opus encoder complexity from 0 to 10. Lower settings
+    /// reduce CPU use and can change quality. The default is backend-specific.
     /// Other codecs return an error without changing the encoder.
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     fn set_opus_complexity(&mut self, _level: u8) -> Result<()> {
         Err(crate::error::Error::invalid_parameter(
             "encoder is not Opus",
@@ -364,7 +366,7 @@ pub fn create_encoder(codec: CodecType) -> Result<Box<dyn AudioEncoder>> {
         CodecType::Pcma => Ok(Box::new(PcmaEncoder::new())),
         CodecType::G729 => Ok(Box::new(G729Encoder::new())),
         CodecType::G722 => Ok(Box::new(G722Encoder::new())),
-        #[cfg(feature = "opus")]
+        #[cfg(any(feature = "opus-libopus", feature = "opus"))]
         CodecType::Opus => Ok(Box::new(OpusEncoder::new()?)),
     }
 }
@@ -386,7 +388,7 @@ pub fn create_decoder(codec: CodecType) -> Result<Box<dyn AudioDecoder>> {
         CodecType::Pcma => Ok(Box::new(PcmaDecoder::new())),
         CodecType::G729 => Ok(Box::new(G729Decoder::new())),
         CodecType::G722 => Ok(Box::new(G722Decoder::new())),
-        #[cfg(feature = "opus")]
+        #[cfg(any(feature = "opus-libopus", feature = "opus"))]
         CodecType::Opus => Ok(Box::new(OpusDecoder::new()?)),
     }
 }
@@ -500,7 +502,7 @@ mod tests {
         // Two 10 ms G.729 frames make one 20 ms packet.
         assert_eq!(CodecType::G729.pcm_samples_per_packet(), 160);
         assert_eq!(CodecType::G729.samples_per_frame(), 80);
-        #[cfg(feature = "opus")]
+        #[cfg(any(feature = "opus-libopus", feature = "opus"))]
         {
             assert_eq!(CodecType::Opus.pcm_rate(), 48000);
             assert_eq!(CodecType::Opus.pcm_samples_per_packet(), 960);
@@ -514,7 +516,7 @@ mod tests {
     fn rtp_ticks_per_packet_is_twenty_ms_of_clock() {
         assert_eq!(CodecType::Pcmu.rtp_ticks_per_packet(), 160);
         assert_eq!(CodecType::G729.rtp_ticks_per_packet(), 160);
-        #[cfg(feature = "opus")]
+        #[cfg(any(feature = "opus-libopus", feature = "opus"))]
         assert_eq!(CodecType::Opus.rtp_ticks_per_packet(), 960);
     }
 
@@ -528,7 +530,7 @@ mod tests {
         assert!(out[1..].iter().all(|&s| s == 0));
     }
 
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     #[test]
     fn negotiate_opus_by_rtpmap_name_on_a_dynamic_pt() {
         let sdp = "v=0\r\n\
@@ -539,7 +541,7 @@ mod tests {
         assert_eq!(negotiate_codec_with_pt(sdp), Some((CodecType::Opus, 96)));
     }
 
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus-libopus", feature = "opus"))]
     #[test]
     fn negotiate_opus_on_111_without_an_rtpmap() {
         let sdp = "m=audio 5004 RTP/AVP 111 0\r\n";

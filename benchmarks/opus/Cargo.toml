@@ -1,0 +1,26 @@
+[package]
+name = "opus-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "opus-probe"
+path = "probe.rs"
+
+[features]
+reference = ["rtp-engine/opus-libopus"]
+native = ["rtp-engine/opus"]
+count = ["dep:stats_alloc"]
+
+[dependencies]
+rtp-engine = { path = "../..", default-features = false }
+stats_alloc = { version = "0.1.10", optional = true }
+
+[profile.release]
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"

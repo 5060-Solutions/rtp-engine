@@ -337,7 +337,6 @@ impl VoiceProcessor {
             shared: Arc::clone(self),
             accumulator: FrameAccumulator::new(device_rate),
             device_rate,
-            scratch: Vec::new(),
         }
     }
 
@@ -578,7 +577,6 @@ pub struct RenderPath {
     shared: Arc<VoiceProcessor>,
     accumulator: Option<FrameAccumulator>,
     device_rate: u32,
-    scratch: Vec<f32>,
 }
 
 impl RenderPath {
@@ -611,9 +609,8 @@ impl RenderPath {
                 return;
             };
 
-            self.scratch.clear();
-            accumulator.push(played, &mut self.scratch, |frame| {
-                if let Err(e) = backend.analyze_render_frame(std::iter::once(&*frame)) {
+            accumulator.analyze(played, |frame| {
+                if let Err(e) = backend.analyze_render_frame(std::iter::once(frame)) {
                     log::debug!("Voice processing: render frame failed: {e}");
                 }
             });
@@ -627,7 +624,6 @@ impl RenderPath {
         if let Some(accumulator) = self.accumulator.as_mut() {
             accumulator.reset();
         }
-        self.scratch.clear();
     }
 }
 
