@@ -3,6 +3,7 @@ name = "opus-probe"
 version = "0.0.0"
 edition = "2024"
 publish = false
+default-run = "opus-probe"
 
 [[bin]]
 name = "opus-probe"
@@ -11,6 +12,7 @@ path = "probe.rs"
 [features]
 reference = ["rtp-engine/opus-libopus"]
 native = ["rtp-engine/opus"]
+stream = ["rtp-engine/stream"]
 count = ["dep:stats_alloc"]
 
 [dependencies]
@@ -24,3 +26,8 @@ strip = true
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[bin]]
+name = "stream-probe"
+path = "stream.rs"
+required-features = ["stream", "count", "native"]

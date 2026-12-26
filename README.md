@@ -233,7 +233,7 @@ The repository follows current **stable Rust** and tests the minimum compiler, *
 | --- | :---: | --- | --- |
 | Core | Always | RTP, RTCP, G.711, G.722, G.729, resampling, jitter buffering and STUN helpers | Rust |
 | `g711` | Yes | Compatibility flag. G.711 remains available with defaults disabled. | Rust |
-| `opus` | Yes | Rust Opus via `opura`, including SILK, hybrid and CELT | Rust |
+| `opus` | Yes | Rust Opus via `kodecs-opus`, including SILK, hybrid and CELT | Rust |
 | `opus-libopus` | No | Reference libopus built through `opusic-c` | CMake and a C compiler |
 | `srtp` | Yes | SRTP and SRTCP contexts | Rust |
 | `device` | Yes | CPAL input and output, audio taps | Platform audio libraries |

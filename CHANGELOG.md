@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+- Reuse received payload buffers and add StreamCore::playout_into for caller-owned PCM.
+
 - Reuse buffers for desktop capture, playout and streaming sample-rate conversion. Use `StreamResampler::process_into` to reuse output across calls.
-- Raise the minimum Rust version to 1.98. Switch the default `opus` feature to `opura` 0.2.14 with a wideband speech profile and cross-decoding tests. Enable `opus-libopus` to retain the C reference library.
+- Raise the minimum Rust version to 1.98. Switch the default `opus` feature to `kodecs-opus` 0.3 (pinned fork) with in-band FEC, a wideband speech profile and cross-decoding tests. Enable `opus-libopus` to retain the C reference library.
 - Feed complete speaker frames directly to the echo canceller. Only partial frames need buffering.
 - Add `OpusEncoder::with_bitrate` for setting the target speech bitrate.
 

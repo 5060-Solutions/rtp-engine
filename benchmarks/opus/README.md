@@ -1,8 +1,31 @@
 # Rust Opus in rtp-engine
 
-The default `opus` feature pins [opura 0.2.14](https://github.com/ekhodzitsky/opura/tree/91329faeadaf2be206c3e79cca10fb13bc1a0abc). The optional `opus-libopus` feature selects reference libopus 1.6.1. The safe Rust requirement covers the default Opus codec and its adapter. It does not cover the reference build, device drivers or the rest of the application.
+The default `opus` feature pins [the kodecs-opus FEC fork](https://github.com/5060-Solutions/kodecs/tree/5c1b353a8e58c4ed2734d9882cc9fc13a3a86eb7/kodecs-opus). The optional `opus-libopus` feature selects reference libopus 1.6.1. The safe Rust requirement covers the default Opus codec and its adapter. It does not cover the reference build, device drivers or the rest of the application.
 
-## Safe Rust selection, December 26, 2026
+## Secure RTP comparison, December 26, 2026
+
+The fork supplies just the Opus library. Its normal and build dependency trees are empty. Preserve the [BSD license and notices](https://github.com/5060-Solutions/kodecs/blob/5c1b353a8e58c4ed2734d9882cc9fc13a3a86eb7/kodecs-opus/LICENSE) when distributing binaries. The git revision is for evaluation. A crates.io release needs a registry version with these changes.
+
+The probe drives two StreamCore endpoints in memory with SRTP and 60 ms fixed jitter buffering. It uses the same 48 kHz mono speech, 32 kbps, complexity 10 and 10% expected loss for both versions. The receiver only uses a following packet already queued at playout. No extra waiting is introduced. Each run warms 100 frames and counts the next 1,000. Times are medians of three alternating release run medians on an Apple M4 Max. Allocation instrumentation was active in both runs. Send includes encoding and protection. Ingest authenticates, decrypts and buffers. Playout includes decoding. No socket, device or audio processing costs are included.
+
+| Build | Loss | Send µs | Ingest µs | Playout µs | Allocations and reallocations per 1,000 ticks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 41912b8 Opura, owned playout | 0% | 241.0 | 0.29 | 24.9 | 8,000 |
+| FEC fork, reusable playout | 0% | 172.0 | 0.21 | 17.5 | 0 |
+| 41912b8 Opura, owned playout | every tenth | 241.3 | 0.29 | 24.8 | 7,900 |
+| FEC fork, reusable playout | every tenth | 172.0 | 0.21 | 17.5 | 0 |
+
+In the original clean run, 5,000 allocations came from sending, 1,000 from ingest and 2,000 from owned playout. The new path combines the codec change with a two-slot encoded payload cache and caller-owned PCM storage. Different packet sizes, bursts or the owned playout API can still allocate. The stripped headless example measured 1,101,120 bytes. This does not predict app download size.
+
+Run from this directory with at least two seconds of little-endian signed 16-bit mono PCM at 48 kHz.
+
+```sh
+cargo run --release --locked --features native,stream,count --bin stream-probe -- voice.pcm
+```
+
+The comparison used the original playout(now) at 41912b8 in place of playout_into and checked that the first event was a frame with 960 samples. The standalone codec test counted 874 redundancy flags per 1,000 measured frames at 24 and 32 kbps and none at 16 kbps for this input. A flag is not evidence of recovery. The mixed-backend test compares recovered audio with concealment and decodes the carrier again.
+
+## Historical Opura selection, December 26, 2026
 
 Opura forbids unsafe code in its manifest and uses no build script or dependencies. CI compiles its library directly with `-F unsafe-code` because Cargo caps dependency lints. The adapter forbids unsafe code too. The archive SHA-256 was `06d03801685d383d92351626f5fa7349547776be1c6ac29a63741a9e60a4fe4c`. All 161 compared files matched the recorded Git commit, mapping Cargo.toml.orig to Cargo.toml and excluding Cargo-generated metadata, manifest and lockfile. OSV returned no advisories for this version. These checks do not establish security or long-term maintenance. Preserve LICENSE and THIRD_PARTY_NOTICES.md when distributing binaries.
 
@@ -16,7 +39,7 @@ One release run using the speech workload below measured the following medians. 
 | 24 | 223.5 | 13.7 | 22.85 | SILK | 7.01 |
 | 32 | 248.4 | 25.3 | 31.83 | hybrid | 7.07 |
 
-## Linked size
+## Historical linked size
 
 On macOS arm64 with stable Rust 1.100.1 the stripped Opus over SRTP example was 1,232,416 bytes with opura, 1,396,608 bytes with opus1 and 1,054,576 bytes with libopus. Both decoded 20 frames over loopback. This is a linked demo, not an app download. Run from the repository root.
 
@@ -48,7 +71,7 @@ Apple M4 Max, mono 48 kHz, 20 ms packets, complexity 10, voice signal, 10% expec
 
 The opus1 encoder and decoder made zero observed Rust allocations after warmup at all three rates in the counting run. This excludes initialization, packet loss and mode switches. The counter cannot observe C heap activity. Both encoders signaled redundancy in 874 packets at 24 and 32 kbps and zero at 16 kbps. SI-SDR is an aligned waveform measure. Real devices, burst loss and listening tests are still important.
 
-Run the current opura and reference benchmarks from this directory. Omit the file for generated harmonics or supply your own raw little-endian signed 16-bit mono 48 kHz speech. The probe repeats short clips. Use the same input for both backends.
+Run the current Rust and reference benchmarks from this directory. Omit the file for generated harmonics or supply your own raw little-endian signed 16-bit mono 48 kHz speech. The probe repeats short clips. Use the same input for both backends.
 
 ```sh
 cargo run --locked --release --features native -- voice.pcm

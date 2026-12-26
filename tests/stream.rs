@@ -808,3 +808,43 @@ fn opus_srtp_keeps_playout_cadence_through_reordering_and_burst_loss() {
     }
     assert_eq!(rx.stats().jitter.packets_lost, 4);
 }
+
+#[test]
+fn reusable_playout_keeps_pcm_capacity_and_event_order() {
+    let mut cfg = StreamConfig::new(CodecType::Pcmu, PEER);
+    cfg.jitter = JitterMode::Fixed { delay_ms: 40 };
+    cfg.rtp_timeout = Duration::from_millis(80);
+    let mut owned = StreamCore::new(cfg.clone(), None).unwrap();
+    let mut reuse = StreamCore::new(cfg, None).unwrap();
+    let start = Instant::now();
+    let mut pcm = vec![123; 160];
+    let ptr = pcm.as_ptr();
+    let mut saw_both = false;
+    for tick in 0_u16..18 {
+        let now = start + Duration::from_millis(u64::from(tick) * 20);
+        if matches!(tick, 1 | 2 | 4 | 5 | 6 | 7) {
+            let packet = rtp(0, tick, u32::from(tick) * 160, 3, &[tick as u8; 160]);
+            owned.ingest(&packet, PEER, now).unwrap();
+            reuse.ingest(&packet, PEER, now).unwrap();
+        }
+        let events = owned.playout(now);
+        let (timeout, kind) = reuse.playout_into(now, &mut pcm);
+        let mut iter = events.iter();
+        if let Some(silent_for) = timeout {
+            assert_eq!(iter.next(), Some(&StreamEvent::Timeout { silent_for }));
+            saw_both |= kind.is_some();
+        }
+        match kind {
+            Some(kind) => {
+                let Some(StreamEvent::Frame(frame)) = iter.next() else {
+                    panic!("missing audio")
+                };
+                assert_eq!((frame.kind, &frame.pcm), (kind, &pcm));
+            }
+            None => assert_eq!(pcm, [] as [i16; 0]),
+        }
+        assert!(iter.next().is_none());
+        assert_eq!(pcm.as_ptr(), ptr);
+    }
+    assert!(saw_both);
+}

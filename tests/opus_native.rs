@@ -1,7 +1,7 @@
 //! Raw Opus RTP payload contract, including cross-decoding with libopus.
 #![cfg(feature = "opus")]
 
-use opura::Packet;
+use kodecs_opus::packet;
 use rtp_engine::codec::{AudioDecoder, AudioEncoder, RustOpusDecoder, RustOpusEncoder};
 
 fn speech(n: usize, len: usize) -> Vec<i16> {
@@ -26,10 +26,7 @@ fn mode_and_duration_follow_the_packet_on_the_wire() {
             assert_eq!(enc.encode(&speech(n, len), &mut buf), len);
             assert_eq!(buf[0], 42);
             let p = &buf[1..];
-            assert_eq!(
-                usize::from(Packet::parse(p).unwrap().duration_samples()),
-                len
-            );
+            assert_eq!(packet::samples(p, 48000).unwrap(), len);
             // Decode the TOC independently of the encoder (RFC 6716, table 2).
             let config = p[0] >> 3;
             if len < 480 {

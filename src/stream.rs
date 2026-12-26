@@ -215,6 +215,8 @@ struct DtmfSend {
     sent: u16,
 }
 
+/// Receive capacity and maximum retained payload buffer size.
+const SOCKET_BUFFER_BYTES: usize = 2048;
 /// The RFC 4733 end-of-event bit, in the second payload byte.
 const END_BIT: u8 = 0x80;
 /// The volume DTMF is sent at: -10 dBm0 (RFC 4733 §2.3.4).
@@ -289,6 +291,8 @@ pub struct StreamCore {
     last_packet: Option<Instant>,
     last_timeout: Option<Instant>,
     playing: bool,
+    // A second slot keeps the pool warm across a single missing packet.
+    spare_payloads: [Vec<u8>; 2],
     ssrc: u32,
     seq: u16,
     timestamp: u32,
@@ -340,6 +344,7 @@ impl StreamCore {
             last_packet: None,
             last_timeout: None,
             playing: false,
+            spare_payloads: Default::default(),
             ssrc: rand::random(),
             seq: rand::random(),
             timestamp: rand::random(),
@@ -510,8 +515,15 @@ impl StreamCore {
             }));
         }
 
+        let mut owned = std::mem::take(&mut self.spare_payloads[0]);
+        self.spare_payloads.swap(0, 1);
+        // Leave room for variable-rate frames without retaining oversized packets.
+        if payload.len() > owned.capacity() && payload.len() <= SOCKET_BUFFER_BYTES {
+            owned.reserve_exact(payload.len().next_power_of_two());
+        }
+        owned.extend_from_slice(payload);
         self.jitter
-            .push_at(header.sequence, header.timestamp, payload.to_vec(), now);
+            .push_at(header.sequence, header.timestamp, owned, now);
         Ok(None)
     }
 
@@ -520,41 +532,66 @@ impl StreamCore {
     /// next frame.
     pub fn playout(&mut self, now: Instant) -> Vec<StreamEvent> {
         let mut events = Vec::new();
+        let mut pcm = Vec::new();
+        let (timeout, frame) = self.playout_into(now, &mut pcm);
+        if let Some(silent_for) = timeout {
+            events.push(StreamEvent::Timeout { silent_for });
+        }
+        if let Some(kind) = frame {
+            events.push(StreamEvent::Frame(AudioFrame { pcm, kind }));
+        }
+        events
+    }
+
+    /// Advance one tick using the caller's reusable PCM storage.
+    /// Returns the optional timeout duration and optional frame kind, in event order.
+    /// The buffer is cleared even before playout starts. A frame always has one
+    /// packet of samples, including after a loss or a change of packet duration.
+    pub fn playout_into(
+        &mut self,
+        now: Instant,
+        pcm: &mut Vec<i16>,
+    ) -> (Option<Duration>, Option<FrameKind>) {
+        pcm.clear();
         let start = *self.started.get_or_insert(now);
         let since = self.last_packet.unwrap_or(start);
         let reported = self.last_timeout.map_or(since, |t| t.max(since));
-        let silent_for = now.saturating_duration_since(since);
-        if now.saturating_duration_since(reported) >= self.config.rtp_timeout {
+        let timeout = if now.saturating_duration_since(reported) >= self.config.rtp_timeout {
             self.last_timeout = Some(now);
-            events.push(StreamEvent::Timeout { silent_for });
-        }
-
+            Some(now.saturating_duration_since(since))
+        } else {
+            None
+        };
         let samples = self.config.codec.pcm_samples_per_packet();
-        if let Some(packet) = self.jitter.pop_at(now) {
+        let kind = if let Some(mut packet) = self.jitter.pop_at(now) {
             self.playing = true;
-            let mut pcm = Vec::with_capacity(samples);
-            let kind = if packet.payload.is_empty() {
+            pcm.reserve(samples);
+            if packet.payload.is_empty() {
                 let next = self.jitter.peek_next().map(|p| p.payload.as_slice());
-                self.decoder.conceal_loss(samples, next, &mut pcm);
+                self.decoder.conceal_loss(samples, next, pcm);
                 FrameKind::Concealed
             } else {
-                self.decoder.decode(&packet.payload, &mut pcm);
+                self.decoder.decode(&packet.payload, pcm);
+                // Keep only a normal socket-sized buffer, never a jumbo datagram.
+                if packet.payload.capacity() <= SOCKET_BUFFER_BYTES {
+                    packet.payload.clear();
+                    if self.spare_payloads[0].capacity() == 0 {
+                        self.spare_payloads[0] = packet.payload;
+                    } else if self.spare_payloads[1].capacity() == 0 {
+                        self.spare_payloads[1] = packet.payload;
+                    }
+                }
                 FrameKind::Received
-            };
-            // A peer sending a different ptime, or a corrupt payload, must not
-            // change the frame size the caller relies on.
-            pcm.resize(samples, 0);
-            events.push(StreamEvent::Frame(AudioFrame { pcm, kind }));
+            }
         } else if self.playing {
-            let mut pcm = Vec::with_capacity(samples);
-            self.decoder.comfort_noise(samples, &mut pcm);
-            pcm.resize(samples, 0);
-            events.push(StreamEvent::Frame(AudioFrame {
-                pcm,
-                kind: FrameKind::Silence,
-            }));
-        }
-        events
+            pcm.reserve(samples);
+            self.decoder.comfort_noise(samples, pcm);
+            FrameKind::Silence
+        } else {
+            return (timeout, None);
+        };
+        pcm.resize(samples, 0);
+        (timeout, Some(kind))
     }
 
     /// Queue a DTMF digit to be sent as RFC 4733 events in place of the next
@@ -742,7 +779,7 @@ pub struct MediaStream {
     core: StreamCore,
     outgoing: DatagramBatch,
     ticker: tokio::time::Interval,
-    pending: VecDeque<StreamEvent>,
+    pending: Option<StreamEvent>,
     buf: Vec<u8>,
 }
 
@@ -769,8 +806,8 @@ impl MediaStream {
             outgoing: DatagramBatch::default(),
             core: StreamCore::new(config, srtp)?,
             ticker,
-            pending: VecDeque::new(),
-            buf: vec![0; 2048],
+            pending: None,
+            buf: vec![0; SOCKET_BUFFER_BYTES],
         })
     }
 
@@ -792,7 +829,7 @@ impl MediaStream {
     /// Cancel-safe: dropping the future loses nothing already received.
     pub async fn recv_frame(&mut self) -> Result<StreamEvent> {
         loop {
-            if let Some(event) = self.pending.pop_front() {
+            if let Some(event) = self.pending.take() {
                 return Ok(event);
             }
             tokio::select! {
@@ -808,7 +845,14 @@ impl MediaStream {
                 },
                 _ = self.ticker.tick() => {
                     let now = tokio::time::Instant::now().into_std();
-                    self.pending.extend(self.core.playout(now));
+                    let mut pcm = Vec::new();
+                    let (timeout, frame) = self.core.playout_into(now, &mut pcm);
+                    // A tick produces at most one frame. Report a simultaneous
+                    // timeout first and keep the frame for the next call.
+                    self.pending = frame.map(|kind| StreamEvent::Frame(AudioFrame { pcm, kind }));
+                    if let Some(silent_for) = timeout {
+                        return Ok(StreamEvent::Timeout { silent_for });
+                    }
                 }
             }
         }

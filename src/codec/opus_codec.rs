@@ -8,7 +8,7 @@
 //! VoIP defaults to a 32 kbit/s target with in-band FEC requested. SILK and
 //! hybrid packets may include recovery data for the preceding frame.
 //!
-//! The default `opus` backend uses opura. With `opus-libopus`,
+//! The default `opus` backend uses kodecs-opus. With `opus-libopus`,
 //! `opusic-c` / `opusic-sys` build the reference library
 //! (1.6) from source on every platform. It was `audiopus`, whose bundled copy
 //! predated what CMake 4 will configure and which linked whatever system
