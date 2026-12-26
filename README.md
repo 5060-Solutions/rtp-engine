@@ -1,6 +1,6 @@
 ![5060 Solutions · rtp-engine · Real-time media for Rust. Four 20 ms Opus packets and two pictures at 25 fps share an 80 ms timeline.](https://raw.githubusercontent.com/5060-Solutions/rtp-engine/main/assets/rtp-engine.svg)
 
-[![crates.io](https://img.shields.io/crates/v/rtp-engine?color=0284c7&label=crates.io)](https://crates.io/crates/rtp-engine) [![API documentation](https://docs.rs/rtp-engine/badge.svg)](https://docs.rs/rtp-engine/latest/rtp_engine/) [![Build and test](https://github.com/5060-Solutions/rtp-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/5060-Solutions/rtp-engine/actions/workflows/ci.yml) [![Rust 1.89 or newer](https://img.shields.io/badge/rustc-1.89%2B-1e405e)](https://github.com/5060-Solutions/rtp-engine/blob/main/Cargo.toml) [![MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-25796e)](#license)
+[![crates.io](https://img.shields.io/crates/v/rtp-engine?color=0284c7&label=crates.io)](https://crates.io/crates/rtp-engine) [![API documentation](https://docs.rs/rtp-engine/badge.svg)](https://docs.rs/rtp-engine/latest/rtp_engine/) [![Build and test](https://github.com/5060-Solutions/rtp-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/5060-Solutions/rtp-engine/actions/workflows/ci.yml) [![Rust 1.98 or newer](https://img.shields.io/badge/rustc-1.98%2B-1e405e)](https://github.com/5060-Solutions/rtp-engine/blob/main/Cargo.toml) [![MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-25796e)](#license)
 
 **rtp-engine** carries live audio, H.264 and VP8 video over RTP. Give it a microphone and speaker, drive a server call with 20 ms PCM frames, or work directly with packets. Your application handles signaling, chooses the media route and negotiates codecs and keys.
 
@@ -227,13 +227,13 @@ cargo test --locked --no-default-features --features video \
 
 ## Build options
 
-The repository follows current **stable Rust** and tests the minimum compiler, **Rust 1.89**, separately. The crate uses the 2024 edition.
+The repository follows current **stable Rust** and tests the minimum compiler, **Rust 1.98**, separately. The crate uses the 2024 edition.
 
 | Cargo feature | Default | What it enables | Build requirements |
 | --- | :---: | --- | --- |
 | Core | Always | RTP, RTCP, G.711, G.722, G.729, resampling, jitter buffering and STUN helpers | Rust |
 | `g711` | Yes | Compatibility flag. G.711 remains available with defaults disabled. | Rust |
-| `opus` | Yes | Rust Opus via `opus-pure`, including SILK, hybrid and CELT | Rust |
+| `opus` | Yes | Rust Opus via `opus1`, including SILK, hybrid and CELT | Rust |
 | `opus-libopus` | No | Reference libopus built through `opusic-c` | CMake and a C compiler |
 | `srtp` | Yes | SRTP and SRTCP contexts | Rust |
 | `device` | Yes | CPAL input and output, audio taps | Platform audio libraries |

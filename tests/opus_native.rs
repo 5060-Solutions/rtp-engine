@@ -1,7 +1,7 @@
 //! Raw Opus RTP payload contract, including cross-decoding with libopus.
 #![cfg(feature = "opus")]
 
-use opus_pure::{OpusMode, packet};
+use opus1::{SampleRate, packet};
 use rtp_engine::codec::{AudioDecoder, AudioEncoder, RustOpusDecoder, RustOpusEncoder};
 
 fn speech(n: usize, len: usize) -> Vec<i16> {
@@ -26,15 +26,14 @@ fn mode_and_duration_follow_the_packet_on_the_wire() {
             assert_eq!(enc.encode(&speech(n, len), &mut buf), len);
             assert_eq!(buf[0], 42);
             let p = &buf[1..];
-            assert_eq!(packet::samples_48k(p).unwrap(), len);
-            assert_eq!(
-                packet::mode(p).unwrap(),
-                if len < 480 {
-                    OpusMode::CeltOnly
-                } else {
-                    OpusMode::SilkOnly
-                }
-            );
+            assert_eq!(packet::nb_samples(p, SampleRate::Hz48000).unwrap(), len);
+            // Decode the TOC independently of the encoder (RFC 6716, table 2).
+            let config = p[0] >> 3;
+            if len < 480 {
+                assert!(config >= 16, "expected CELT");
+            } else {
+                assert!(config < 12, "expected SILK");
+            }
             let mut out = vec![123];
             dec.decode(p, &mut out);
             assert_eq!(out[0], 123);
@@ -86,13 +85,11 @@ fn decode_each_others_packets_with_loss() {
                 p
             })
             .collect();
-        // RFC 6716 §4.2.3: for one mono 20 ms SILK/hybrid frame, the
-        // first two bits after the TOC are voice activity and the LBRR flag.
         let recovery = packets
             .iter()
             .enumerate()
             .skip(5)
-            .find(|(_, p)| p.len() > 1 && p[0] & 0x87 == 0 && p[1] & 0x40 != 0)
+            .find(|(_, p)| packet::has_lbrr(p).unwrap())
             .map(|(i, _)| i);
         // At 16 kb/s both backends may spend the budget on the primary audio.
         if rate >= 24_000 {

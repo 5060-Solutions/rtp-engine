@@ -1,20 +1,13 @@
-# Opus backend comparison
+# Rust Opus in rtp-engine
 
-The default Rust backend removes the C build step for Opus. It used more space and CPU in these macOS arm64 tests on an Apple M4 Max with Rust 1.100.1, libopus 1.6.1 and opus-pure 0.2.7.
+The default `opus` feature uses [opus1 0.3.0](https://github.com/RealEffect/opus1/tree/13eee3ecfd9fc9b6932a4d10a72f1d24d0140627). The optional `opus-libopus` feature selects reference libopus 1.6.1. CI checks that default builds exclude C Opus and tests cross-decoding separately.
 
 ## Linked size
 
-Each stripped executable sent and decoded 20 encrypted frames on loopback. These numbers include the runtime, RTP, SRTP and the selected codec. App downloads depend on the rest of the app, platform and packaging.
-
-| Release optimization | libopus bytes | Rust bytes | Difference |
-| --- | ---: | ---: | ---: |
-| Speed (3) | 1,257,552 | 1,465,296 | +16.5% |
-| Size (s) | 1,054,656 | 1,184,032 | +12.3% |
-
-Run from the repository root. Setting just `opus-pure` to `opt-level="z"` in the size build brought the Rust executable to 1,174,768 bytes.
+On macOS arm64 with stable Rust 1.100.1 the stripped Opus over SRTP example was 1,396,608 bytes with opus1 and 1,054,576 bytes with libopus. Both decoded 20 frames over loopback. This is a linked demo, not an app download. Run from the repository root.
 
 ```sh
-for opt in 3 s; do
+for opt in s; do
   for backend in opus-libopus opus; do
     CARGO_PROFILE_RELEASE_STRIP=true CARGO_PROFILE_RELEASE_OPT_LEVEL=$opt \
     CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
@@ -28,20 +21,18 @@ done
 
 ## Generated speech
 
-The probe used a single synthesized English voice, mono 48 kHz, complexity 10, expected loss 10%, 100 warmup frames and 1,000 measured 20 ms frames without drops. Times in microseconds are the median of three runs per backend, alternating order. The timing excludes signal analysis and allocation counting.
+Apple M4 Max, mono 48 kHz, 20 ms packets, complexity 10, voice signal, 10% expected loss and in-band recovery enabled. Each run used one synthesized English voice with 100 warmup and 1,000 measured frames. Times in microseconds are medians across three runs per backend in alternating order. Timing excludes analysis and allocation counting.
 
 | Target kbps | Backend | Encode median / p95 | Decode median / p95 | Actual kbps | Mode | SI-SDR dB |
 | ---: | --- | ---: | ---: | ---: | --- | ---: |
-| 16 | libopus | 102.3 / 114.2 | 11.1 / 12.5 | 16.16 | hybrid | 6.80 |
-| 16 | Rust | 109.0 / 111.9 | 12.9 / 14.3 | 16.11 | hybrid | 6.76 |
-| 24 | libopus | 128.0 / 142.1 | 7.7 / 8.7 | 22.80 | SILK | 7.00 |
-| 24 | Rust | 152.0 / 156.9 | 13.5 / 14.8 | 23.02 | hybrid | 6.80 |
-| 32 | libopus | 139.5 / 155.6 | 13.3 / 14.9 | 31.67 | hybrid | 7.08 |
-| 32 | Rust | 154.8 / 160.4 | 15.6 / 16.8 | 31.30 | hybrid | 7.06 |
+| 16 | libopus | 102.9 / 114.5 | 11.0 / 12.4 | 16.16 | hybrid | 6.80 |
+| 16 | opus1 | 59.8 / 65.0 | 6.4 / 8.0 | 16.04 | hybrid | 6.83 |
+| 24 | libopus | 132.1 / 147.0 | 7.9 / 9.0 | 22.80 | SILK | 7.00 |
+| 24 | opus1 | 75.2 / 81.0 | 5.3 / 6.3 | 22.82 | SILK | 7.00 |
+| 32 | libopus | 142.4 / 159.5 | 13.6 / 15.3 | 31.67 | hybrid | 7.08 |
+| 32 | opus1 | 84.8 / 90.2 | 8.7 / 10.2 | 31.72 | hybrid | 7.06 |
 
-Adaptive mode selection differed at 24 kbps. Both encoders signaled redundancy in 874 of 1,000 packets at 24 and 32 kbps and zero at 16 kbps. The separate interop test drops a frame and compares recovery against ordinary concealment in both directions. SI-SDR compares aligned waveforms (307 samples of measured offset here). It cannot establish listener preference or quality on a lossy call.
-
-The counting build observed 8,000 Rust allocations or reallocations per 1,000 encode/decode pairs with opus-pure and zero with libopus. The counter excludes C allocations. It measures allocation traffic, not peak memory or leaks.
+The Rust encoder and decoder made zero observed Rust allocations after warmup at all three rates in the counting run. This excludes initialization, packet loss and mode switches. The counter cannot observe C heap activity. Both encoders signaled redundancy in 874 packets at 24 and 32 kbps and zero at 16 kbps. SI-SDR is an aligned waveform measure. Real devices, burst loss and listening tests are still important.
 
 Run from this directory. Omit the file for generated harmonics or supply your own raw little-endian signed 16-bit mono 48 kHz speech. The probe repeats short clips. Use the same input for both backends.
 
@@ -56,21 +47,13 @@ cargo test --manifest-path ../../Cargo.toml --locked --no-default-features \
 
 Before changing the default, measure app builds on each target, check sustained CPU and memory on physical devices, and test live SIP and WebRTC calls with multiple speakers and burst loss.
 
-## Scratch-buffer experiment
+## Dependency review, December 26, 2026
 
-Run `./compare.sh voice.pcm` here with Python 3 and `patch` installed. Omit the filename for generated harmonics. The script copies opus-pure 0.2.7 into a temporary directory, applies [the experiment](reuse.patch), counts allocations and compares length-prefixed encoded packets byte for byte. It leaves the Cargo registry, engine dependency and lockfiles untouched. The upstream [license](opus-pure-LICENSE) applies to the codec source in the patch.
+The locked opus1 archive SHA-256 was `8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d`. All 186 compared files matched the recorded source revision, including the original manifest, Rust source and COPYING. The comparison excluded Cargo-generated metadata, normalized manifest and lockfile. This confirms consistency with the published source, not the trustworthiness of the authors.
 
-On the speech input above, all 3,000 measured packets matched. After warmup the patched codec made zero Rust allocations across the counting runs. The patch borrows SILK input slices and keeps small encoder checkpoints and CELT band arrays on the stack. Larger range buffers retain a heap fallback. Check stack usage on mobile and cover mode changes and loss before adopting this patch. Normal `opus` builds still use the published crate.
+Upstream describes a fork of opus-rs 0.1.37 derived from libopus. Preserve [COPYING](https://github.com/RealEffect/opus1/blob/13eee3ecfd9fc9b6932a4d10a72f1d24d0140627/COPYING), including the fdlibm notices, when distributing binaries. The selected std, heap and analysis features use no runtime dependencies or build script. We do not enable neural weights or DRED. The library contains unsafe Rust, including SIMD and initialization code. Keep native ARM and x86 coverage and repeat the interoperability tests on upgrades.
 
-## Dependency review, 2026-12-26
-
-The locked [opus-pure 0.2.7](https://crates.io/crates/opus-pure/0.2.7) archive matched the SHA-256 checksum in Cargo.lock, `2da4787754eb8715b77c17af519b5de1e1c37d8fdb009c5aac8ae4c14da8fa79`. Its recorded [source revision](https://github.com/stephenberry/opus-pure/tree/0f95a52a7d8704fc2d7edfbe52e5f7fcf46e5bcd) has no runtime dependencies. Retain its BSD-3-Clause license and upstream notices in downstream distributions. The library uses platform-specific unsafe SIMD code. Rust and a small dependency tree alone do not establish safety.
-
-The OSV query for this version and the engine lockfile audit against RustSec revision `bc59f0e1a3b483937cc168f612e1fee83e0216ec` returned no known vulnerabilities. The engine also has an unrelated [maintenance warning for chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) in recording filename generation. These checks cover published advisories and provenance. They are not an independent security audit.
-
-Our integration uses raw Opus packets, mono signed 16-bit PCM and serial encoding. It limits decoded duration to 120 ms. Keep the adjacent-packet recovery test, encrypted burst-loss test and mixed-backend tests when updating. Run both native x86 and ARM jobs because SIMD dispatch differs. Test loss with real calls before release, particularly CELT concealment where upstream documents differences from the reference.
-
-For upstream review, propose the SILK input borrows separately from CELT scratch space and range-coder checkpoints. Compare packet bytes across rates, complexity levels and mode transitions, measure stack high-water marks on constrained threads and count allocations during loss separately. The allocation result above covers steady speech only. This repository carries an experiment, not an upstream fork.
+The OSV query for this version and the engine lockfile audit against RustSec revision `bc59f0e1a3b483937cc168f612e1fee83e0216ec` returned no known vulnerabilities. The engine has an unrelated [maintenance warning for chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) in recording filename generation. These checks are not an independent security audit.
 
 ## Rust alternatives, December 26, 2026
 
@@ -86,4 +69,4 @@ An exploratory comparison used separate release executables with thin adapters a
 
 Each candidate decoded 3,000 libopus 1.6.1 packets and libopus returned 960 samples for each of 3,000 packets from each candidate. Each candidate also produced the requested duration on 300 simulated losses. Duration alone cannot establish successful recovery or perceived quality. A separate temporary opus1 engine build passed the 386 headless checks and the three mixed-backend tests, including the check for redundant audio at 24 and 32 kbps.
 
-The opus-rs, rusty-opus and opus-pure probes all compiled on Rust 1.89. The faster opus1 requires 1.98, and its standalone probe was 26.7% larger than the opus-pure probe. Treat it as a candidate for clients with newer toolchains. Confirm size, energy, packet loss and listening quality on real devices before switching.
+The opus-rs, rusty-opus and opus-pure probes all compiled on Rust 1.89. The faster opus1 requires 1.98, and its standalone probe was 26.7% larger than the opus-pure probe.

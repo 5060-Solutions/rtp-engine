@@ -3,11 +3,11 @@ use super::{
     AudioDecoder, AudioEncoder, BITRATE_BPS, CodecType, EXPECTED_LOSS_PERCENT, Error,
     MAX_DECODED_SAMPLES, OPUS_RATE, Result, VALID_FRAME_LENGTHS, validate_bitrate,
 };
-use opus_pure::{Application, Bandwidth, Signal};
+use opus1::{Application, Bandwidth, Bitrate, Channels, InbandFec, SampleRate, Signal};
 
 /// Rust Opus encoder. Uses the same 48 kHz PCM and RTP clock as libopus.
 pub struct RustOpusEncoder {
-    inner: Box<opus_pure::OpusEncoder>,
+    inner: Box<opus1::OpusEncoder>,
 }
 
 impl RustOpusEncoder {
@@ -20,14 +20,21 @@ impl RustOpusEncoder {
     pub fn with_bitrate(bps: u32) -> Result<Self> {
         validate_bitrate(bps)?;
         let mut inner = Box::new(
-            opus_pure::OpusEncoder::new(OPUS_RATE as i32, 1, Application::Voip)
+            opus1::OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
                 .map_err(|e| Error::codec(format!("Rust Opus encoder: {e}")))?,
         );
-        inner.bitrate_bps = bps as i32;
-        inner.signal_type = Some(Signal::Voice);
-        inner.complexity = 10;
-        inner.use_inband_fec = true;
-        inner.packet_loss_perc = i32::from(EXPECTED_LOSS_PERCENT);
+        inner
+            .set_bitrate(Bitrate::BitsPerSecond(bps.try_into().map_err(|_| {
+                Error::invalid_parameter("Opus bitrate cannot be zero")
+            })?));
+        inner.set_signal(Signal::Voice);
+        inner
+            .set_complexity(10)
+            .map_err(|e| Error::codec(format!("Rust Opus complexity: {e}")))?;
+        inner.set_inband_fec(InbandFec::On);
+        inner
+            .set_packet_loss_perc(EXPECTED_LOSS_PERCENT)
+            .map_err(|e| Error::codec(format!("Rust Opus packet loss: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -35,7 +42,7 @@ impl RustOpusEncoder {
     /// 48 kHz. Short frames below 10 ms require CELT and are still allowed.
     pub fn wideband_speech() -> Result<Self> {
         let mut encoder = Self::with_bitrate(16_000)?;
-        encoder.inner.max_bandwidth = Bandwidth::Wideband;
+        encoder.inner.set_max_bandwidth(Bandwidth::Wideband);
         Ok(encoder)
     }
 }
@@ -46,7 +53,7 @@ impl AudioEncoder for RustOpusEncoder {
             return 0;
         }
         let mut packet = [0; 4000];
-        match self.inner.encode_s16(pcm, pcm.len(), &mut packet) {
+        match self.inner.encode_i16(pcm, pcm.len(), &mut packet) {
             Ok(n) => {
                 output.extend_from_slice(&packet[..n]);
                 pcm.len()
@@ -62,8 +69,9 @@ impl AudioEncoder for RustOpusEncoder {
         if level > 10 {
             return Err(Error::invalid_parameter("Opus complexity must be 0..=10"));
         }
-        self.inner.complexity = i32::from(level);
-        Ok(())
+        self.inner
+            .set_complexity(level)
+            .map_err(|e| Error::codec(format!("Rust Opus complexity: {e}")))
     }
 
     fn payload_type(&self) -> u8 {
@@ -76,13 +84,13 @@ impl AudioEncoder for RustOpusEncoder {
 
 /// Rust Opus decoder for SILK, hybrid and CELT packets.
 pub struct RustOpusDecoder {
-    inner: Box<opus_pure::OpusDecoder>,
+    inner: Box<opus1::OpusDecoder>,
 }
 
 impl RustOpusDecoder {
     /// Decode to 48 kHz mono.
     pub fn new() -> Result<Self> {
-        let inner = opus_pure::OpusDecoder::new(OPUS_RATE as i32, 1)
+        let inner = opus1::OpusDecoder::new(SampleRate::Hz48000, Channels::Mono)
             .map_err(|e| Error::codec(format!("Rust Opus decoder: {e}")))?;
         Ok(Self {
             inner: Box::new(inner),
@@ -93,9 +101,9 @@ impl RustOpusDecoder {
         let start = out.len();
         out.resize(start + frame, 0);
         let result = if fec {
-            self.inner.decode_fec_s16(packet, frame, &mut out[start..])
+            self.inner.decode_fec_i16(packet, frame, &mut out[start..])
         } else {
-            self.inner.decode_s16(packet, frame, &mut out[start..])
+            self.inner.decode_i16(packet, frame, &mut out[start..])
         };
         match result {
             Ok(n) => out.truncate(start + n),
@@ -109,7 +117,7 @@ impl RustOpusDecoder {
 
 impl AudioDecoder for RustOpusDecoder {
     fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) {
-        if let Ok(n @ 1..=MAX_DECODED_SAMPLES) = opus_pure::packet::samples_48k(packet) {
+        if let Ok(n @ 1..=MAX_DECODED_SAMPLES) = self.inner.nb_samples(packet) {
             self.run(packet, n, false, out);
         }
     }
@@ -132,7 +140,7 @@ impl std::fmt::Debug for RustOpusEncoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RustOpusEncoder")
             .field("rate", &OPUS_RATE)
-            .field("bitrate_bps", &self.inner.bitrate_bps)
+            .field("bitrate_bps", &self.inner.bitrate())
             .finish()
     }
 }

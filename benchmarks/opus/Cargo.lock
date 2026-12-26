@@ -263,10 +263,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "opus-pure"
-version = "0.2.7"
+name = "opus1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da4787754eb8715b77c17af519b5de1e1c37d8fdb009c5aac8ae4c14da8fa79"
+checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
 
 [[package]]
 name = "opusic-c"
@@ -366,7 +366,7 @@ dependencies = [
  "bytemuck",
  "chrono",
  "log",
- "opus-pure",
+ "opus1",
  "opusic-c",
  "rand",
  "rubato",

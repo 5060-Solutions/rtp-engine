@@ -322,7 +322,7 @@ fn sender_reports_align_audio_and_video_across_timestamp_wrap() {
     );
     assert_eq!(video_timestamp(0, Duration::from_nanos(41_666_667)), 3750);
     assert_eq!(
-        video_timestamp(7, Duration::from_secs(86_400)),
+        video_timestamp(7, Duration::from_hours(24)),
         7u32.wrapping_add((86_400_u64 * 90_000) as u32)
     );
     assert!(SenderClock::from_rtcp(&compound, 999).is_none());

@@ -131,7 +131,7 @@ jobs:
       - name: Verify native Opus alone and against libopus
         run: |
           cargo tree --locked -e normal,build --prefix none > "$RUNNER_TEMP/engine-deps"
-          grep -q '^opus-pure ' "$RUNNER_TEMP/engine-deps"
+          grep -q '^opus1 ' "$RUNNER_TEMP/engine-deps"
           if grep -E '^(opusic-c|opusic-sys|audiopus_sys|opus-sys) ' "$RUNNER_TEMP/engine-deps"; then
             echo "Default build unexpectedly includes a C Opus dependency"
             exit 1
@@ -151,11 +151,11 @@ jobs:
           cargo test --locked --no-default-features --features video --test ffmpeg_interop -- --ignored --nocapture
 
   msrv:
-    name: Minimum Rust 1.89
+    name: Minimum Rust 1.98
     runs-on: ubuntu-latest
     # Keep the supported compiler separate from Dependabot's action updates.
     env:
-      RUSTUP_TOOLCHAIN: "1.89.0"
+      RUSTUP_TOOLCHAIN: "1.98.0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

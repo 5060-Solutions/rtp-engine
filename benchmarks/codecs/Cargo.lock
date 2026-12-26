@@ -83,12 +83,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
-name = "bytemuck"
-version = "1.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
-
-[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -159,7 +153,7 @@ name = "codec-probe"
 version = "0.0.0"
 dependencies = [
  "rtp-engine 0.2.1",
- "rtp-engine 0.2.2",
+ "rtp-engine 0.2.4",
  "stats_alloc",
 ]
 
@@ -390,6 +384,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "opus1"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
+
+[[package]]
 name = "opusic-c"
 version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -504,18 +504,17 @@ dependencies = [
 
 [[package]]
 name = "rtp-engine"
-version = "0.2.2"
+version = "0.2.4"
 dependencies = [
  "aes",
  "audioadapter-buffers",
  "base64",
- "bytemuck",
  "chrono",
  "ctr",
  "hmac",
  "log",
  "memchr",
- "opusic-c",
+ "opus1",
  "rand",
  "rubato",
  "serde",

@@ -235,8 +235,7 @@ impl RtpCounters {
     pub fn rx_quality(&self) -> RxQualitySnapshot {
         self.rx_quality
             .lock()
-            .map(|q| q.snapshot(Instant::now()))
-            .unwrap_or_default()
+            .map_or_default(|q| q.snapshot(Instant::now()))
     }
 
     /// The far end's latest report, with its age as of now.
