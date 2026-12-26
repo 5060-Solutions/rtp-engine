@@ -71,3 +71,19 @@ The OSV query for this version and the engine lockfile audit against RustSec rev
 Our integration uses raw Opus packets, mono signed 16-bit PCM and serial encoding. It limits decoded duration to 120 ms. Keep the adjacent-packet recovery test, encrypted burst-loss test and mixed-backend tests when updating. Run both native x86 and ARM jobs because SIMD dispatch differs. Test loss with real calls before release, particularly CELT concealment where upstream documents differences from the reference.
 
 For upstream review, propose the SILK input borrows separately from CELT scratch space and range-coder checkpoints. Compare packet bytes across rates, complexity levels and mode transitions, measure stack high-water marks on constrained threads and count allocations during loss separately. The allocation result above covers steady speech only. This repository carries an experiment, not an upstream fork.
+
+## Rust alternatives, December 26, 2026
+
+An exploratory comparison used separate release executables with thin adapters around each crate, the same speech input as above, 48 kHz mono and 20 ms frames. The adapters requested VoIP, voice, complexity 10, in-band FEC and 10% expected loss. Each run warmed up 100 frames and measured 1,000. Times are medians of three run medians on an M4 Max under varying load. Float-only APIs include the cost of conversion to or from signed 16-bit audio. These measurements use stock crates. The one-off adapters are separate from the two-backend reproduction commands above.
+
+| Crate | Encode µs at 16 / 24 / 32 kbps | Decode µs at 32 kbps | Allocations per 1,000 pairs at 32 kbps | Stripped probe bytes |
+| --- | ---: | ---: | ---: | ---: |
+| [opus-pure 0.2.7](https://github.com/stephenberry/opus-pure) | 112.5 / 157.5 / 159.3 | 16.2 | 8,000 | 989,424 |
+| [opus-rs 0.1.42](https://github.com/restsend/opus-rs) | 129.9 / 172.4 / 186.5 | 19.9 | 0 | 1,044,112 |
+| [rusty-opus 1.2.3](https://github.com/Remade-With-Rust/rusty-opus) | 165.7 / 169.0 / 169.1 | 17.2 | 0 | 1,078,336 |
+| [opus1 0.3.0](https://github.com/RealEffect/opus1) | 59.4 / 76.0 / 85.5 | 9.0 | 0 | 1,253,776 |
+| [ropus 0.14.0](https://github.com/0x4D44/ropus) | 162.2 / 225.6 / 246.2 | 21.8 | 437,264 | 1,105,584 |
+
+Each candidate decoded 3,000 libopus 1.6.1 packets and libopus returned 960 samples for each of 3,000 packets from each candidate. Each candidate also produced the requested duration on 300 simulated losses. Duration alone cannot establish successful recovery or perceived quality. A separate temporary opus1 engine build passed the 386 headless checks and the three mixed-backend tests, including the check for redundant audio at 24 and 32 kbps.
+
+The opus-rs, rusty-opus and opus-pure probes all compiled on Rust 1.89. The faster opus1 requires 1.98, and its standalone probe was 26.7% larger than the opus-pure probe. Treat it as a candidate for clients with newer toolchains. Confirm size, energy, packet loss and listening quality on real devices before switching.
