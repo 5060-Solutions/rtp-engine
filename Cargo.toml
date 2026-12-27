@@ -93,11 +93,8 @@ srtp = ["dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:subtle", "dep:base64"
 device = ["dep:cpal"]
 # Acoustic echo cancellation and noise suppression for desktop capture.
 #
-# Off by default: it builds WebRTC's audio processing module from C++ source,
-# which needs `meson`, `ninja` and a C++ toolchain on the build host. Mobile
-# must leave it off — Android and iOS already apply the platform's own echo
-# cancellation, and stacking a second one on top sounds worse than either.
-audio-proc = ["dep:webrtc-audio-processing"]
+# Experimental Rust audio processing for desktop only.
+audio-proc = ["dep:sonora"]
 # A headless per-call media stream (`stream::MediaStream`): PCM frames in and
 # out over a caller-supplied socket, on the caller's task, with no audio
 # device and no threads. For servers carrying many calls.
@@ -118,8 +115,8 @@ rand = "0.10"
 # Audio device (optional)
 cpal = { version = "0.18", optional = true }
 
-# Echo cancellation / noise suppression (optional; builds C++ from source)
-webrtc-audio-processing = { version = "2.1", features = ["bundled"], optional = true }
+# Echo cancellation / noise suppression (optional experimental Rust backend)
+sonora = { version = "=0.3.0", optional = true }
 
 # High-quality audio resampling
 rubato = "5.0"
@@ -151,17 +148,6 @@ tokio = { version = "1", features = ["full", "macros", "test-util"] }
 env_logger = "0.11"
 proptest = "1"
 tempfile = "3"
-
-# Upstream 2.1.0 does not build for windows-msvc and mis-detects the
-# architecture when cross-compiling for Apple targets. This only affects this
-# crate's own builds and tests -- Cargo ignores [patch] from a dependency, so a
-# consumer that wants `audio-proc` on Windows needs the same stanza in its own
-# workspace root. See https://github.com/tonarino/webrtc-audio-processing/pull/102
-#
-# Pin the patch as well as the lockfile so deliberate dependency updates
-# keep building the reviewed native code.
-[patch.crates-io]
-webrtc-audio-processing-sys = { git = "https://github.com/5060-Solutions/webrtc-audio-processing.git", rev = "79d84c8" }
 
 [[example]]
 name = "headless"

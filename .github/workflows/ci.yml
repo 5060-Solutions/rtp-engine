@@ -24,10 +24,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-latest is 26.04, whose g++ 15 fuses multiply-adds by default
-        # and used to halve the echo canceller's attenuation (#15). The WebRTC
-        # fork now builds with -ffp-contract=off, so this job is the proof that
-        # the newest image stays within the test's threshold.
         os: [ubuntu-latest, macos-latest, windows-latest]
         rust: [stable, beta]
     steps:
@@ -36,26 +32,11 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
-      # meson and ninja build the bundled WebRTC audio processing C++ sources
-      # that the `audio-proc` feature needs. --all-features turns it on.
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev meson ninja-build
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install meson ninja
-      - name: Install Python (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install dependencies (Windows)
-        if: runner.os == 'Windows'
-        run: pip install meson ninja
-      # Without this meson finds mingw's g++ first, and abseil-cpp does not
-      # compile against mingw's windows.foundation.h.
+          sudo apt-get install -y libasound2-dev
       - name: Set up MSVC (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -168,7 +149,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev meson ninja-build
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo check --locked --all-features
 
   clippy:
@@ -180,8 +161,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install ALSA dev and the audio-proc toolchain
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev meson ninja-build
+      - name: Install ALSA development headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Clippy
         run: cargo clippy --all-features --all-targets
 
@@ -203,8 +184,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install ALSA dev and the audio-proc toolchain
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev meson ninja-build
+      - name: Install ALSA development headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Build docs
         run: cargo doc --all-features --no-deps
         env:

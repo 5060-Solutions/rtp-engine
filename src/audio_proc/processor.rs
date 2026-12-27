@@ -14,29 +14,8 @@
 //! device callbacks arrive at unrelated sizes and must be re-framed
 //! independently.
 //!
-//! # Why this is opt-in
-//!
-//! Behind the `audio-proc` feature, off by default, for two reasons:
-//!
-//! 1. It pulls in a C++ library that builds from source and needs `meson`,
-//!    `ninja` and a C++ toolchain present. That is a fine ask for a desktop
-//!    build and an unreasonable one for a library consumer who only wants RTP.
-//!
-//!    Windows needs two things beyond that, both learned the hard way:
-//!    build from a Visual Studio developer prompt so meson finds `cl.exe`
-//!    rather than mingw's `g++` (abseil does not compile against mingw's
-//!    `windows.foundation.h`), and set `CXXFLAGS=/std:c++20`, because WebRTC
-//!    uses designated initializers that MSVC rejects under the C++17 the
-//!    vendored `meson.build` asks for. GCC and Clang accept them as an
-//!    extension, so only Windows trips on it.
-//! 2. Mobile must not enable it. Android's `VOICE_COMMUNICATION` source and
-//!    iOS's `.voiceChat` mode already apply the platform's own AEC, tuned to
-//!    that specific hardware. A second canceller stacked on a tuned one sounds
-//!    worse than either alone — the two adapt against each other.
-//!
-//! With the feature off, every type here still exists and every call still
-//! compiles; the processor simply reports itself disabled and audio passes
-//! through untouched. Callers have one code path either way.
+//! This experiment uses Sonora for desktop AEC, noise suppression and AGC2.
+//! Phones retain their platform voice processing.
 
 use std::sync::{Arc, RwLock};
 
@@ -194,6 +173,85 @@ enum Side {
     Render,
 }
 
+// Sonora needs a single processing context. Only capture touches the DSP.
+// Bound the render queue and the work per callback even if one device stalls.
+#[cfg(feature = "audio-proc")]
+struct RustAudio {
+    render_tx: std::sync::mpsc::SyncSender<[f32; 480]>,
+    capture: std::sync::Mutex<(
+        sonora::AudioProcessing,
+        std::sync::mpsc::Receiver<[f32; 480]>,
+    )>,
+}
+
+#[cfg(feature = "audio-proc")]
+impl RustAudio {
+    fn new(rate: u32, c: VoiceProcessorConfig) -> Self {
+        use sonora::config::{
+            Config, FixedDigital, GainController2, NoiseSuppression, NoiseSuppressionLevel,
+        };
+        let level = match c.noise_level {
+            NoiseLevel::Low => NoiseSuppressionLevel::Low,
+            NoiseLevel::Moderate => NoiseSuppressionLevel::Moderate,
+            NoiseLevel::High => NoiseSuppressionLevel::High,
+            NoiseLevel::VeryHigh => NoiseSuppressionLevel::VeryHigh,
+        };
+        let config = Config {
+            high_pass_filter: c.echo_cancellation.then(Default::default),
+            echo_canceller: c.echo_cancellation.then(Default::default),
+            noise_suppression: c.noise_suppression.then_some(NoiseSuppression {
+                level,
+                ..Default::default()
+            }),
+            gain_controller2: c.gain_control.then(|| GainController2 {
+                input_volume_controller: false,
+                adaptive_digital: c.fixed_gain_db.is_none().then(Default::default),
+                fixed_digital: FixedDigital {
+                    gain_db: f32::from(c.fixed_gain_db.unwrap_or(0).min(90)),
+                },
+            }),
+            ..Default::default()
+        };
+        let mono = sonora::StreamConfig::new(rate, 1);
+        // Match the capture high-pass filter on the render reference.
+        // Leaving it unfiltered impaired convergence on narrowband tones.
+        let mut aec = sonora::config::EchoCanceller3Config::default();
+        aec.filter.high_pass_filter_echo_reference = true;
+        let dsp = sonora::AudioProcessing::builder()
+            .echo_canceller3_config(aec)
+            .capture_config(mono)
+            .render_config(mono)
+            .config(config)
+            .build();
+        let (render_tx, rx) = std::sync::mpsc::sync_channel(8);
+        Self {
+            render_tx,
+            capture: std::sync::Mutex::new((dsp, rx)),
+        }
+    }
+
+    fn render(&self, frame: &[f32]) {
+        let mut samples = [0.; 480];
+        samples[..frame.len()].copy_from_slice(frame);
+        let _ = self.render_tx.try_send(samples);
+    }
+
+    fn process(&self, frame: &mut [f32]) -> Result<(), sonora::Error> {
+        let Ok(mut guard) = self.capture.try_lock() else {
+            return Ok(());
+        };
+        let (dsp, rx) = &mut *guard;
+        let mut output = [0.; 480];
+        let out = &mut output[..frame.len()];
+        for render in rx.try_iter().take(8) {
+            dsp.process_render_f32(&[&render[..frame.len()]], &mut [out])?;
+        }
+        dsp.process_capture_f32(&[frame], &mut [out])?;
+        frame.copy_from_slice(out);
+        Ok(())
+    }
+}
+
 /// The processor's lifecycle.
 ///
 /// It starts in `Negotiating` because neither audio thread has opened its
@@ -207,10 +265,7 @@ enum State {
     },
     /// Both rates agreed and the backend is running.
     #[cfg(feature = "audio-proc")]
-    Active {
-        rate: u32,
-        backend: webrtc_audio_processing::Processor,
-    },
+    Active { rate: u32, backend: Box<RustAudio> },
     /// Off for the rest of the call: not compiled in, not configured, the two
     /// devices disagreed on a rate, or the backend refused to start.
     Disabled,
@@ -309,11 +364,14 @@ impl VoiceProcessor {
     pub fn stats(&self) -> VoiceStats {
         #[cfg(feature = "audio-proc")]
         if let State::Active { backend, .. } = &*self.read_state() {
-            let stats = backend.get_stats();
+            let Ok(processor) = backend.capture.try_lock() else {
+                return VoiceStats::default();
+            };
+            let stats = processor.0.statistics();
             return VoiceStats {
                 echo_return_loss_db: stats.echo_return_loss,
                 echo_return_loss_enhancement_db: stats.echo_return_loss_enhancement,
-                delay_ms: stats.delay_ms,
+                delay_ms: stats.delay_ms.and_then(|ms| ms.try_into().ok()),
             };
         }
         VoiceStats::default()
@@ -380,7 +438,7 @@ impl VoiceProcessor {
                 backend,
             } => {
                 if *active == rate {
-                    backend.reinitialize();
+                    **backend = RustAudio::new(rate, self.config);
                     log::info!(
                         "Voice processing: {side:?} stream restarted at {rate} Hz, echo estimate reset"
                     );
@@ -424,63 +482,7 @@ impl VoiceProcessor {
 
     #[cfg(feature = "audio-proc")]
     fn build_backend(rate: u32, config: VoiceProcessorConfig) -> State {
-        use webrtc_audio_processing::{
-            Processor,
-            config::{
-                Config, EchoCanceller, GainController, GainController1, HighPassFilter,
-                NoiseSuppression, NoiseSuppressionLevel,
-            },
-        };
-
-        let backend = match Processor::new(rate) {
-            Ok(p) => p,
-            Err(e) => {
-                log::warn!("Voice processing failed to start at {rate} Hz: {e}; disabling");
-                return State::Disabled;
-            }
-        };
-
-        let level = match config.noise_level {
-            NoiseLevel::Low => NoiseSuppressionLevel::Low,
-            NoiseLevel::Moderate => NoiseSuppressionLevel::Moderate,
-            NoiseLevel::High => NoiseSuppressionLevel::High,
-            NoiseLevel::VeryHigh => NoiseSuppressionLevel::VeryHigh,
-        };
-
-        backend.set_config(Config {
-            // Strongly recommended alongside echo cancellation: DC and rumble
-            // below the voice band make the adaptive filter converge worse.
-            high_pass_filter: config.echo_cancellation.then(HighPassFilter::default),
-            // No stream delay supplied: AEC3 estimates it. We cannot supply a
-            // useful one anyway, because the render reference is taken at the
-            // device callback and the true delay is the hardware's, which cpal
-            // does not report consistently across backends.
-            echo_canceller: config.echo_cancellation.then_some(EchoCanceller::Full {
-                stream_delay_ms: None,
-            }),
-            noise_suppression: config.noise_suppression.then_some(NoiseSuppression {
-                level,
-                analyze_linear_aec_output: false,
-            }),
-            // Digital-only. AdaptiveAnalog would require us to drive the OS
-            // mixer's capture level, which this crate does not touch.
-            gain_controller: config.gain_control.then(|| {
-                GainController::GainController1(match config.fixed_gain_db {
-                    None => GainController1 {
-                        mode: webrtc_audio_processing::config::GainControllerMode::AdaptiveDigital,
-                        ..GainController1::default()
-                    },
-                    Some(db) => GainController1 {
-                        mode: webrtc_audio_processing::config::GainControllerMode::FixedDigital,
-                        compression_gain_db: db.min(90),
-                        enable_limiter: true,
-                        ..GainController1::default()
-                    },
-                })
-            }),
-            ..Config::default()
-        });
-
+        let backend = Box::new(RustAudio::new(rate, config));
         log::info!(
             "Voice processing active at {rate} Hz (aec={}, ns={}, agc={})",
             config.echo_cancellation,
@@ -543,7 +545,7 @@ impl CapturePath {
 
             self.scratch.clear();
             accumulator.push(input, &mut self.scratch, |frame| {
-                if let Err(e) = backend.process_capture_frame(std::iter::once(&mut *frame)) {
+                if let Err(e) = backend.process(frame) {
                     // Leave the frame as-is: unprocessed voice beats dropped
                     // voice. Logged at debug because a persistent failure would
                     // otherwise flood at 100 lines a second.
@@ -610,9 +612,7 @@ impl RenderPath {
             };
 
             accumulator.analyze(played, |frame| {
-                if let Err(e) = backend.analyze_render_frame(std::iter::once(frame)) {
-                    log::debug!("Voice processing: render frame failed: {e}");
-                }
+                backend.render(frame);
             });
         }
 
@@ -813,6 +813,52 @@ mod tests {
             "echo energy should drop by at least half after convergence \
              (in={energy_in:.4}, out={energy_out:.4})"
         );
+    }
+
+    #[cfg(feature = "audio-proc")]
+    #[test]
+    fn delayed_broadband_echo_at_device_rates() {
+        for rate in [16000, 48000] {
+            for delay in [0, 4, 10] {
+                let vp = VoiceProcessor::new(VoiceProcessorConfig {
+                    echo_cancellation: true,
+                    ..Default::default()
+                });
+                let mut capture = vp.capture_path(rate);
+                let mut render = vp.render_path(rate);
+                let len = rate as usize / 100;
+                let mut history = std::collections::VecDeque::from(vec![vec![0.; len]; delay]);
+                let mut seed = 1234u32;
+                let mut input = 0.;
+                let mut output = 0.;
+                for n in 0..400 {
+                    let far = (0..len)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            seed as i32 as f32 / i32::MAX as f32 * 0.4
+                        })
+                        .collect::<Vec<_>>();
+                    render.analyze(&far);
+                    history.push_back(far);
+                    let mut near = history.pop_front().unwrap();
+                    for v in &mut near {
+                        *v *= 0.5;
+                    }
+                    let out = capture.process(&near);
+                    assert_eq!(out.len(), len);
+                    if n >= 300 {
+                        let energy =
+                            |x: &[f32]| x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+                        input += energy(&near);
+                        output += energy(out);
+                    }
+                }
+                assert!(
+                    output < input * 0.5,
+                    "{rate} Hz, {delay} frames: {output}/{input}"
+                );
+            }
+        }
     }
 
     /// The control for [`the_canceller_attenuates_a_synthetic_echo`]. Without
