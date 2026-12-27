@@ -63,7 +63,8 @@ fn main() {
         .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
     for rate in [16000, 24000, 32000] {
         let mut encoder = OpusEncoder::with_bitrate(rate).unwrap();
-        encoder.set_opus_complexity(10).unwrap();
+        let level = std::env::var("OPUS_COMPLEXITY").map_or(10, |s| s.parse().unwrap());
+        encoder.set_opus_complexity(level).unwrap();
         let mut decoder = OpusDecoder::new().unwrap();
         let mut packet = Vec::with_capacity(4000);
         let mut pcm = Vec::with_capacity(5760);

@@ -617,6 +617,11 @@ impl StreamCore {
         self.encoder.set_opus_complexity(level)
     }
 
+    /// Set the expected outbound loss (0–100 percent) from peer feedback.
+    pub fn set_opus_packet_loss(&mut self, percent: u8) -> Result<()> {
+        self.encoder.set_opus_packet_loss(percent)
+    }
+
     /// Build the datagrams for the next 20 ms: the audio `pcm` encoded, or,
     /// while a digit is being sent, its telephone-event packet instead (the
     /// last one three times, RFC 4733 §2.5.1.4). `pcm` must be exactly one

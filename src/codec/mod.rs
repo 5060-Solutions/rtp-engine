@@ -279,6 +279,13 @@ pub trait AudioEncoder: Send {
         ))
     }
 
+    /// Update the Opus sender's expected packet loss without resetting its history.
+    fn set_opus_packet_loss(&mut self, _percent: u8) -> Result<()> {
+        Err(crate::error::Error::invalid_parameter(
+            "encoder is not Opus",
+        ))
+    }
+
     /// Get the RTP payload type for this encoder.
     fn payload_type(&self) -> u8;
 

@@ -65,6 +65,15 @@ impl AudioEncoder for RustOpusEncoder {
         }
     }
 
+    fn set_opus_packet_loss(&mut self, percent: u8) -> Result<()> {
+        if percent > 100 {
+            return Err(Error::invalid_parameter("Opus loss must be 0..=100"));
+        }
+        self.inner
+            .set_packet_loss_perc(percent)
+            .map_err(codec_error)
+    }
+
     fn set_opus_complexity(&mut self, level: u8) -> Result<()> {
         self.inner.set_complexity(level).map_err(codec_error)
     }

@@ -1200,6 +1200,8 @@ fn run_audio_tx(
         let cb_pending = pending_pcm.clone();
         let cb_tap = tap.clone();
         let mut mic_packet_count = 0_u64;
+        let mut loss_ticks = 0_u8;
+        let mut last_loss = 10;
         let mut converted = Vec::with_capacity(samples_per_frame + 64);
         let mut pcm = Vec::with_capacity(samples_per_frame);
 
@@ -1317,7 +1319,25 @@ fn run_audio_tx(
                         }
 
                         let queued = match cb_audio.lock() {
-                            Ok(mut tx) => tx.capture(&pcm),
+                            Ok(mut tx) => {
+                                if codec_type == CodecType::Opus {
+                                    loss_ticks += 1;
+                                    if loss_ticks == 50 {
+                                        loss_ticks = 0;
+                                        if let Some(percent) = cb_gap_counters.opus_loss_hint()
+                                            && percent != last_loss
+                                            && tx
+                                                .packetizer
+                                                .encoder
+                                                .set_opus_packet_loss(percent)
+                                                .is_ok()
+                                        {
+                                            last_loss = percent;
+                                        }
+                                    }
+                                }
+                                tx.capture(&pcm)
+                            }
                             Err(_) => continue,
                         };
                         if queued > 0 {

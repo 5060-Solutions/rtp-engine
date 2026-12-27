@@ -223,6 +223,22 @@ impl RtpCounters {
         }
     }
 
+    /// Sample the peer's feedback without waiting on the RTCP thread.
+    /// Retain the previous setting on contention. After three missing
+    /// report intervals, restore the conservative startup estimate.
+    #[cfg(feature = "device")]
+    pub(crate) fn opus_loss_hint(&self) -> Option<u8> {
+        let guard = self.remote_report.try_lock().ok()?;
+        Some(
+            guard
+                .as_ref()
+                .filter(|r| r.at.elapsed().as_secs() < 15)
+                .map_or(10, |r| {
+                    r.report.fraction_lost_percent.ceil().clamp(0., 30.) as u8
+                }),
+        )
+    }
+
     /// The sending side's counters.
     pub fn tx_health(&self) -> TxHealth {
         TxHealth {
@@ -451,6 +467,28 @@ impl std::fmt::Debug for RtpCounters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "device")]
+    #[test]
+    fn opus_feedback_is_bounded_nonblocking_and_expires() {
+        let c = RtpCounters::new("opus");
+        assert_eq!(c.opus_loss_hint(), Some(10));
+        for (loss, hint) in [(0., 0), (1.2, 2), (99., 30)] {
+            c.record_remote_report(RemoteReport {
+                fraction_lost_percent: loss,
+                cumulative_lost: 0,
+                jitter_ms: 0.,
+                rtt_ms: None,
+                age_ms: 0,
+            });
+            assert_eq!(c.opus_loss_hint(), Some(hint));
+        }
+        let mut guard = c.remote_report.lock().unwrap();
+        assert_eq!(c.opus_loss_hint(), None);
+        guard.as_mut().unwrap().at -= std::time::Duration::from_secs(16);
+        drop(guard);
+        assert_eq!(c.opus_loss_hint(), Some(10));
+    }
 
     /// The per-packet quality, the send side's counters and the far end's
     /// report all reach the snapshot, and a reset clears them.

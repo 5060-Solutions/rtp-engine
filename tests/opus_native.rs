@@ -55,6 +55,9 @@ fn reject_invalid_inputs_without_overwriting_prior_output() {
     }
     let mut enc = RustOpusEncoder::new().unwrap();
     assert!(enc.set_opus_complexity(11).is_err());
+    enc.set_opus_packet_loss(0).unwrap();
+    enc.set_opus_packet_loss(100).unwrap();
+    assert!(enc.set_opus_packet_loss(101).is_err());
     let mut bytes = vec![9];
     assert_eq!(enc.encode(&[1; 959], &mut bytes), 0);
     assert_eq!(bytes, [9]);
