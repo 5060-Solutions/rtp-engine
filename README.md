@@ -239,6 +239,7 @@ The repository follows current **stable Rust** and tests the minimum compiler, *
 | `device` | Yes | CPAL input and output, audio taps | Platform audio libraries |
 | `stream` | No | Headless streams and packet processing, includes `srtp` | Rust |
 | `video` | No | H.264 and VP8 RTP, RTCP feedback and sender timing | Rust |
+| `sonora-aec` | No | Experimental desktop echo cancellation, noise suppression and gain control | Rust |
 | `audio-proc` | No | Desktop echo cancellation, noise suppression and gain control | C++ toolchain, Meson and Ninja |
 
 ### Opus backends
@@ -259,6 +260,8 @@ See the [size, speed and recovery measurements](benchmarks/opus/README.md) befor
 <summary><strong>Enabling desktop voice processing</strong></summary>
 
 Add `audio-proc` and enable the desired options through [`audio_proc::set_default_config`][processing] before opening a session. They start off. If a mobile OS is already processing the microphone, keep this feature disabled.
+
+For desktop testing without the WebRTC C++ build, enable `sonora-aec` alone. The same configuration API drives Sonora. If both features are enabled, `audio-proc` takes precedence. Keep both off on mobile. Validate speakerphone echo, double talk and Bluetooth route changes on hardware before deploying Sonora.
 
 The bundled WebRTC build needs Meson and Ninja in addition to the native toolchain. On Windows MSVC and when cross-compiling for Apple targets, put the following in the **consuming workspace root**. Cargo applies patches from that root only. See [the upstream build fix](https://github.com/tonarino/webrtc-audio-processing/pull/102).
 

@@ -76,6 +76,8 @@ jobs:
       # shipping Rust factory on each OS before compiling the reference codec.
       - name: Test Rust Opus with encrypted audio
         run: cargo test --locked --features stream --test stream --test opus_native -- --test-threads=1
+      - name: Exercise the opt-in Sonora processor separately
+        run: cargo test --locked --no-default-features --features sonora-aec --lib audio_proc:: -- --test-threads=1
       # --all-features turns on audio-proc, so this actually runs the echo
       # canceller on every platform rather than only proving it links.
       #

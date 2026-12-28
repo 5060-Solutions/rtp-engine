@@ -98,6 +98,8 @@ device = ["dep:cpal"]
 # must leave it off — Android and iOS already apply the platform's own echo
 # cancellation, and stacking a second one on top sounds worse than either.
 audio-proc = ["dep:webrtc-audio-processing"]
+# Experimental desktop alternative. audio-proc takes precedence when both are enabled.
+sonora-aec = ["dep:sonora"]
 # A headless per-call media stream (`stream::MediaStream`): PCM frames in and
 # out over a caller-supplied socket, on the caller's task, with no audio
 # device and no threads. For servers carrying many calls.
@@ -106,6 +108,7 @@ stream = ["srtp"]
 video = ["dep:memchr"]
 
 [dependencies]
+sonora = { version = "=0.3.0", optional = true }
 # Core
 log = "0.4"
 thiserror = "2.0"

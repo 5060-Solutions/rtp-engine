@@ -113,7 +113,7 @@ pub struct MediaSession {
     rx_level: Arc<AtomicU32>,
     /// Echo cancellation and noise suppression, shared by the TX and RX threads.
     /// Disabled unless the host called `audio_proc::set_default_config` and the
-    /// crate was built with the `audio-proc` feature.
+    /// crate was built with `audio-proc` or `sonora-aec`.
     voice: Arc<VoiceProcessor>,
     /// Discontinuous transmission, read by the TX thread before each packet.
     dtx: Arc<AtomicBool>,
@@ -650,7 +650,7 @@ impl MediaSession {
 
     /// Whether echo cancellation and noise suppression are running on this call.
     ///
-    /// False when the crate was built without the `audio-proc` feature, when
+    /// False when the crate was built without either desktop processor, when
     /// the host never enabled it, or when the two audio devices could not agree
     /// on a sample rate the canceller supports — the log says which. Worth
     /// showing in a UI, so a user who turned echo cancellation on can tell

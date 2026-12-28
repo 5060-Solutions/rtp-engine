@@ -103,7 +103,7 @@ impl FrameAccumulator {
 
     /// Feed the echo reference directly when the device supplies whole frames.
     /// Only the fragment straddling a callback boundary needs storage.
-    #[cfg(any(feature = "audio-proc", test))]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec", test))]
     pub(crate) fn analyze(&mut self, mut input: &[f32], mut visit: impl FnMut(&[f32])) {
         if !self.pending.is_empty() {
             let take = input.len().min(self.frame_len - self.pending.len());

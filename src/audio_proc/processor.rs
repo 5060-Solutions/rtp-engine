@@ -16,7 +16,10 @@
 //!
 //! # Why this is opt-in
 //!
-//! Behind the `audio-proc` feature, off by default, for two reasons:
+//! The experimental `sonora-aec` feature uses Sonora when `audio-proc` is absent.
+//! Both are desktop-only. WebRTC wins when both are enabled.
+//!
+//! The WebRTC backend is opt-in for two reasons:
 //!
 //! 1. It pulls in a C++ library that builds from source and needs `meson`,
 //!    `ninja` and a C++ toolchain present. That is a fine ask for a desktop
@@ -34,7 +37,7 @@
 //!    that specific hardware. A second canceller stacked on a tuned one sounds
 //!    worse than either alone — the two adapt against each other.
 //!
-//! With the feature off, every type here still exists and every call still
+//! With both features off, every type here still exists and every call still
 //! compiles; the processor simply reports itself disabled and audio passes
 //! through untouched. Callers have one code path either way.
 
@@ -177,14 +180,14 @@ pub fn default_config() -> VoiceProcessorConfig {
 
 /// Whether this build can do voice processing at all.
 ///
-/// False when the crate was compiled without the `audio-proc` feature, in which
+/// False when the crate was compiled without either audio processor, in which
 /// case [`set_default_config`] will accept a configuration and quietly do
 /// nothing with it. A host with a settings screen should ask this before
 /// offering the user a switch — a control that claims to cancel echo and does
 /// not is worse than no control.
 #[must_use]
 pub const fn is_available() -> bool {
-    cfg!(feature = "audio-proc")
+    cfg!(any(feature = "audio-proc", feature = "sonora-aec"))
 }
 
 /// Which half of the duplex path a handle carries.
@@ -192,6 +195,85 @@ pub const fn is_available() -> bool {
 enum Side {
     Capture,
     Render,
+}
+
+// Sonora needs a single processing context. Only capture touches the DSP.
+// Bound the render queue and the work per callback even if one device stalls.
+#[cfg(all(feature = "sonora-aec", any(test, not(feature = "audio-proc"))))]
+struct RustAudio {
+    render_tx: std::sync::mpsc::SyncSender<[f32; 480]>,
+    capture: std::sync::Mutex<(
+        sonora::AudioProcessing,
+        std::sync::mpsc::Receiver<[f32; 480]>,
+    )>,
+}
+
+#[cfg(all(feature = "sonora-aec", any(test, not(feature = "audio-proc"))))]
+impl RustAudio {
+    fn new(rate: u32, c: VoiceProcessorConfig) -> Self {
+        use sonora::config::{
+            Config, FixedDigital, GainController2, NoiseSuppression, NoiseSuppressionLevel,
+        };
+        let level = match c.noise_level {
+            NoiseLevel::Low => NoiseSuppressionLevel::Low,
+            NoiseLevel::Moderate => NoiseSuppressionLevel::Moderate,
+            NoiseLevel::High => NoiseSuppressionLevel::High,
+            NoiseLevel::VeryHigh => NoiseSuppressionLevel::VeryHigh,
+        };
+        let config = Config {
+            high_pass_filter: c.echo_cancellation.then(Default::default),
+            echo_canceller: c.echo_cancellation.then(Default::default),
+            noise_suppression: c.noise_suppression.then_some(NoiseSuppression {
+                level,
+                ..Default::default()
+            }),
+            gain_controller2: c.gain_control.then(|| GainController2 {
+                input_volume_controller: false,
+                adaptive_digital: c.fixed_gain_db.is_none().then(Default::default),
+                fixed_digital: FixedDigital {
+                    gain_db: f32::from(c.fixed_gain_db.unwrap_or(0).min(90)),
+                },
+            }),
+            ..Default::default()
+        };
+        let mono = sonora::StreamConfig::new(rate, 1);
+        // Match the capture high-pass filter on the render reference.
+        // Leaving it unfiltered impaired convergence on narrowband tones.
+        let mut aec = sonora::config::EchoCanceller3Config::default();
+        aec.filter.high_pass_filter_echo_reference = true;
+        let dsp = sonora::AudioProcessing::builder()
+            .echo_canceller3_config(aec)
+            .capture_config(mono)
+            .render_config(mono)
+            .config(config)
+            .build();
+        let (render_tx, rx) = std::sync::mpsc::sync_channel(8);
+        Self {
+            render_tx,
+            capture: std::sync::Mutex::new((dsp, rx)),
+        }
+    }
+
+    fn render(&self, frame: &[f32]) {
+        let mut samples = [0.; 480];
+        samples[..frame.len()].copy_from_slice(frame);
+        let _ = self.render_tx.try_send(samples);
+    }
+
+    fn process(&self, frame: &mut [f32]) -> Result<(), sonora::Error> {
+        let Ok(mut guard) = self.capture.try_lock() else {
+            return Ok(());
+        };
+        let (dsp, rx) = &mut *guard;
+        let mut output = [0.; 480];
+        let out = &mut output[..frame.len()];
+        for render in rx.try_iter().take(8) {
+            dsp.process_render_f32(&[&render[..frame.len()]], &mut [out])?;
+        }
+        dsp.process_capture_f32(&[frame], &mut [out])?;
+        frame.copy_from_slice(out);
+        Ok(())
+    }
 }
 
 /// The processor's lifecycle.
@@ -206,10 +288,13 @@ enum State {
         render: Option<u32>,
     },
     /// Both rates agreed and the backend is running.
-    #[cfg(feature = "audio-proc")]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
     Active {
         rate: u32,
+        #[cfg(feature = "audio-proc")]
         backend: webrtc_audio_processing::Processor,
+        #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+        backend: Box<RustAudio>,
     },
     /// Off for the rest of the call: not compiled in, not configured, the two
     /// devices disagreed on a rate, or the backend refused to start.
@@ -240,12 +325,11 @@ impl VoiceProcessor {
     /// Create a processor for one call.
     ///
     /// Returns a disabled processor — one that copies audio through untouched —
-    /// if `config` enables nothing, or if the crate was built without the
-    /// `audio-proc` feature. That is not an error: it is the default build, and
-    /// the caller's code path is identical either way.
+    /// if `config` enables nothing or the build includes neither processor.
+    /// This is the default configuration.
     #[must_use]
     pub fn new(config: VoiceProcessorConfig) -> Arc<Self> {
-        let compiled_in = cfg!(feature = "audio-proc");
+        let compiled_in = is_available();
         let state = if config.is_any_enabled() && compiled_in {
             State::Negotiating {
                 capture: None,
@@ -255,7 +339,7 @@ impl VoiceProcessor {
             if config.is_any_enabled() && !compiled_in {
                 log::warn!(
                     "Voice processing was requested but rtp-engine was built \
-                     without the 'audio-proc' feature; audio will pass through \
+                     without an audio processor; audio will pass through \
                      unprocessed"
                 );
             }
@@ -294,11 +378,11 @@ impl VoiceProcessor {
     /// not start.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        #[cfg(feature = "audio-proc")]
+        #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
         {
             matches!(&*self.read_state(), State::Active { .. })
         }
-        #[cfg(not(feature = "audio-proc"))]
+        #[cfg(not(any(feature = "audio-proc", feature = "sonora-aec")))]
         {
             false
         }
@@ -307,6 +391,18 @@ impl VoiceProcessor {
     /// The canceller's current echo statistics.
     #[must_use]
     pub fn stats(&self) -> VoiceStats {
+        #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+        if let State::Active { backend, .. } = &*self.read_state() {
+            let Ok(processor) = backend.capture.try_lock() else {
+                return VoiceStats::default();
+            };
+            let stats = processor.0.statistics();
+            return VoiceStats {
+                echo_return_loss_db: stats.echo_return_loss,
+                echo_return_loss_enhancement_db: stats.echo_return_loss_enhancement,
+                delay_ms: stats.delay_ms.and_then(|ms| ms.try_into().ok()),
+            };
+        }
         #[cfg(feature = "audio-proc")]
         if let State::Active { backend, .. } = &*self.read_state() {
             let stats = backend.get_stats();
@@ -374,13 +470,18 @@ impl VoiceProcessor {
             // A stream restarted mid-call — a device change, say. Drop the
             // adapted echo estimate, which describes a path that no longer
             // exists, but keep the backend if the rate still matches.
-            #[cfg(feature = "audio-proc")]
+            #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
             State::Active {
                 rate: active,
                 backend,
             } => {
                 if *active == rate {
+                    #[cfg(feature = "audio-proc")]
                     backend.reinitialize();
+                    #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+                    {
+                        **backend = RustAudio::new(rate, self.config);
+                    }
                     log::info!(
                         "Voice processing: {side:?} stream restarted at {rate} Hz, echo estimate reset"
                     );
@@ -420,6 +521,18 @@ impl VoiceProcessor {
         }
 
         Self::build_backend(capture_rate, config)
+    }
+
+    #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+    fn build_backend(rate: u32, config: VoiceProcessorConfig) -> State {
+        let backend = Box::new(RustAudio::new(rate, config));
+        log::info!(
+            "Voice processing active at {rate} Hz (aec={}, ns={}, agc={})",
+            config.echo_cancellation,
+            config.noise_suppression,
+            config.gain_control
+        );
+        State::Active { rate, backend }
     }
 
     #[cfg(feature = "audio-proc")]
@@ -490,7 +603,7 @@ impl VoiceProcessor {
         State::Active { rate, backend }
     }
 
-    #[cfg(not(feature = "audio-proc"))]
+    #[cfg(not(any(feature = "audio-proc", feature = "sonora-aec")))]
     fn build_backend(_rate: u32, _config: VoiceProcessorConfig) -> State {
         State::Disabled
     }
@@ -529,7 +642,7 @@ impl CapturePath {
     pub fn process<'a>(&'a mut self, input: &'a [f32]) -> &'a [f32] {
         let state = self.shared.read_state();
 
-        #[cfg(feature = "audio-proc")]
+        #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
         if let State::Active { rate, backend } = &*state {
             // The rate is fixed at negotiation, but a device that reopened at a
             // different rate would make the backend panic on frame size rather
@@ -543,7 +656,11 @@ impl CapturePath {
 
             self.scratch.clear();
             accumulator.push(input, &mut self.scratch, |frame| {
-                if let Err(e) = backend.process_capture_frame(std::iter::once(&mut *frame)) {
+                #[cfg(feature = "audio-proc")]
+                let result = backend.process_capture_frame(std::iter::once(&mut *frame));
+                #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+                let result = backend.process(frame);
+                if let Err(e) = result {
                     // Leave the frame as-is: unprocessed voice beats dropped
                     // voice. Logged at debug because a persistent failure would
                     // otherwise flood at 100 lines a second.
@@ -594,13 +711,16 @@ impl RenderPath {
     /// like the delay changed and forces it to re-converge, which is audible as
     /// a burst of echo.
     ///
-    /// Built without the `audio-proc` feature there is no canceller to tell, so
+    /// Built without either audio processor there is no canceller to tell, so
     /// both the lock guard and the samples go unused — hence the attribute.
-    #[cfg_attr(not(feature = "audio-proc"), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "audio-proc", feature = "sonora-aec")),
+        allow(unused_variables)
+    )]
     pub fn analyze(&mut self, played: &[f32]) {
         let state = self.shared.read_state();
 
-        #[cfg(feature = "audio-proc")]
+        #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
         if let State::Active { rate, backend } = &*state {
             if *rate != self.device_rate {
                 return;
@@ -610,6 +730,9 @@ impl RenderPath {
             };
 
             accumulator.analyze(played, |frame| {
+                #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+                backend.render(frame);
+                #[cfg(feature = "audio-proc")]
                 if let Err(e) = backend.analyze_render_frame(std::iter::once(frame)) {
                     log::debug!("Voice processing: render frame failed: {e}");
                 }
@@ -712,7 +835,7 @@ mod tests {
 
     /// Only meaningful with the backend compiled in; asserts the whole
     /// negotiation reaches `Active` for a realistic device pair.
-    #[cfg(feature = "audio-proc")]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
     #[test]
     fn matching_supported_rates_start_the_backend() {
         let vp = VoiceProcessor::new(VoiceProcessorConfig::desktop_default());
@@ -724,7 +847,7 @@ mod tests {
     /// The property that makes this safe to wire into a live call: whatever the
     /// processor does to the samples, it must not lose or invent any beyond the
     /// single frame it is allowed to hold back.
-    #[cfg(feature = "audio-proc")]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
     #[test]
     fn capture_conserves_samples_within_one_frame() {
         let vp = VoiceProcessor::new(VoiceProcessorConfig::desktop_default());
@@ -755,7 +878,7 @@ mod tests {
     /// identical — same backend, same framing, same buffers — and removes only
     /// the canceller's ability to do its job, which is what makes it a usable
     /// control.
-    #[cfg(feature = "audio-proc")]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
     fn echo_energy(feed_reference: bool) -> (f64, f64) {
         let vp = VoiceProcessor::new(VoiceProcessorConfig {
             echo_cancellation: true,
@@ -803,7 +926,7 @@ mod tests {
     }
 
     /// Echo cancellation must actually cancel.
-    #[cfg(feature = "audio-proc")]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
     #[test]
     fn the_canceller_attenuates_a_synthetic_echo() {
         let (energy_in, energy_out) = echo_energy(true);
@@ -815,12 +938,103 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sonora-aec")]
+    #[test]
+    fn sonora_capture_passes_through_during_stats_contention() {
+        let backend = super::RustAudio::new(
+            16000,
+            VoiceProcessorConfig {
+                echo_cancellation: true,
+                ..Default::default()
+            },
+        );
+        let stats_guard = backend.capture.lock().unwrap();
+        let mut frame = [0.125; 160];
+        backend.render(&frame);
+        backend.process(&mut frame).unwrap();
+        assert_eq!(frame.map(f32::to_bits), [0.125_f32.to_bits(); 160]);
+        drop(stats_guard);
+        backend.process(&mut frame).unwrap();
+        assert!(frame.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+    #[test]
+    fn render_backlog_is_cleared_on_restart() {
+        let vp = VoiceProcessor::new(VoiceProcessorConfig {
+            echo_cancellation: true,
+            ..Default::default()
+        });
+        let _capture = vp.capture_path(48000);
+        let mut render = vp.render_path(48000);
+        for _ in 0..12 {
+            render.analyze(&[0.25; 480]);
+        }
+        let pending = || {
+            let state = vp.read_state();
+            let super::State::Active { backend, .. } = &*state else {
+                panic!("processor inactive")
+            };
+            backend.capture.lock().unwrap().1.try_iter().count()
+        };
+        assert_eq!(pending(), 8);
+        render.analyze(&[0.25; 480]);
+        let _render = vp.render_path(48000);
+        assert_eq!(pending(), 0);
+    }
+
+    #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+    #[test]
+    fn delayed_broadband_echo_at_device_rates() {
+        for rate in [16000, 48000] {
+            for delay in [0, 4, 10] {
+                let vp = VoiceProcessor::new(VoiceProcessorConfig {
+                    echo_cancellation: true,
+                    ..Default::default()
+                });
+                let mut capture = vp.capture_path(rate);
+                let mut render = vp.render_path(rate);
+                let len = rate as usize / 100;
+                let mut history = std::collections::VecDeque::from(vec![vec![0.; len]; delay]);
+                let mut seed = 1234u32;
+                let mut input = 0.;
+                let mut output = 0.;
+                for n in 0..400 {
+                    let far = (0..len)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            seed as i32 as f32 / i32::MAX as f32 * 0.4
+                        })
+                        .collect::<Vec<_>>();
+                    render.analyze(&far);
+                    history.push_back(far);
+                    let mut near = history.pop_front().unwrap();
+                    for v in &mut near {
+                        *v *= 0.5;
+                    }
+                    let out = capture.process(&near);
+                    assert_eq!(out.len(), len);
+                    if n >= 300 {
+                        let energy =
+                            |x: &[f32]| x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+                        input += energy(&near);
+                        output += energy(out);
+                    }
+                }
+                assert!(
+                    output < input * 0.5,
+                    "{rate} Hz, {delay} frames: {output}/{input}"
+                );
+            }
+        }
+    }
+
     /// The control for [`the_canceller_attenuates_a_synthetic_echo`]. Without
     /// it, that test would still pass if the capture path were dropping or
     /// zeroing audio for some unrelated reason — this pins the attenuation on
     /// the canceller having seen the reference signal, which is the thing the
     /// [`RenderPath`](super::RenderPath) wiring exists to deliver.
-    #[cfg(feature = "audio-proc")]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
     #[test]
     fn with_no_reference_signal_the_voice_survives() {
         let (energy_in, energy_out) = echo_energy(false);
@@ -855,7 +1069,7 @@ mod tests {
     /// Two calls in one process must not share canceller state: one call's
     /// echo path adapting, or its audio, must not leak into the other.
     /// Interleaves both calls frame by frame, as concurrent calls would be.
-    #[cfg(feature = "audio-proc")]
+    #[cfg(any(feature = "audio-proc", feature = "sonora-aec"))]
     #[test]
     fn two_processors_have_independent_state() {
         let echo_only = VoiceProcessorConfig {
