@@ -1,10 +1,10 @@
 # Rust Opus in rtp-engine
 
-The default `opus` feature pins [the kodecs-opus FEC fork](https://github.com/5060-Solutions/kodecs/tree/5c1b353a8e58c4ed2734d9882cc9fc13a3a86eb7/kodecs-opus). The optional `opus-libopus` feature selects reference libopus 1.6.1. The safe Rust requirement covers the default Opus codec and its adapter. It does not cover the reference build, device drivers or the rest of the application.
+The default `opus` feature pins [the kodecs-opus FEC fork](https://github.com/5060-Solutions/kodecs/tree/4c05ef74b99bcf33efda8a9a8131beadabf8b0b1/kodecs-opus). The optional `opus-libopus` feature selects reference libopus 1.6.1. The safe Rust requirement covers the default Opus codec and its adapter. It does not cover the reference build, device drivers or the rest of the application.
 
 ## Secure RTP comparison, December 26, 2026
 
-The fork supplies just the Opus library. Its normal and build dependency trees are empty. Preserve the [BSD license and notices](https://github.com/5060-Solutions/kodecs/blob/5c1b353a8e58c4ed2734d9882cc9fc13a3a86eb7/kodecs-opus/LICENSE) when distributing binaries. The git revision is for evaluation. A crates.io release needs a registry version with these changes.
+The fork keeps upstream FEC and its follow-up fix (#685 and #711), with our encoder controls and packet duration helper. The measurements below used the earlier revision 5c1b353. Its normal and build dependency trees are empty. Preserve the [BSD license and notices](https://github.com/5060-Solutions/kodecs/blob/4c05ef74b99bcf33efda8a9a8131beadabf8b0b1/kodecs-opus/LICENSE) when distributing binaries. The git revision is for evaluation. A crates.io release needs a registry version with these changes. Versions 0.3.3 and 0.4.0 include unsafe generated code.
 
 The probe drives two StreamCore endpoints in memory with SRTP and 60 ms fixed jitter buffering. It uses the same 48 kHz mono speech, 32 kbps, complexity 10 and 10% expected loss for both versions. The receiver only uses a following packet already queued at playout. No extra waiting is introduced. Each run warms 100 frames and counts the next 1,000. Times are medians of three alternating release run medians on an Apple M4 Max. Allocation instrumentation was active in both runs. Send includes encoding and protection. Ingest authenticates, decrypts and buffers. Playout includes decoding. No socket, device or audio processing costs are included.
 
