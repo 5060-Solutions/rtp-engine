@@ -199,7 +199,7 @@ enum Side {
 
 // Sonora needs a single processing context. Only capture touches the DSP.
 // Bound the render queue and the work per callback even if one device stalls.
-#[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+#[cfg(all(feature = "sonora-aec", any(test, not(feature = "audio-proc"))))]
 struct RustAudio {
     render_tx: std::sync::mpsc::SyncSender<[f32; 480]>,
     capture: std::sync::Mutex<(
@@ -208,7 +208,7 @@ struct RustAudio {
     )>,
 }
 
-#[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]
+#[cfg(all(feature = "sonora-aec", any(test, not(feature = "audio-proc"))))]
 impl RustAudio {
     fn new(rate: u32, c: VoiceProcessorConfig) -> Self {
         use sonora::config::{
@@ -936,6 +936,26 @@ mod tests {
             "echo energy should drop by at least half after convergence \
              (in={energy_in:.4}, out={energy_out:.4})"
         );
+    }
+
+    #[cfg(feature = "sonora-aec")]
+    #[test]
+    fn sonora_capture_passes_through_during_stats_contention() {
+        let backend = super::RustAudio::new(
+            16000,
+            VoiceProcessorConfig {
+                echo_cancellation: true,
+                ..Default::default()
+            },
+        );
+        let stats_guard = backend.capture.lock().unwrap();
+        let mut frame = [0.125; 160];
+        backend.render(&frame);
+        backend.process(&mut frame).unwrap();
+        assert_eq!(frame.map(f32::to_bits), [0.125_f32.to_bits(); 160]);
+        drop(stats_guard);
+        backend.process(&mut frame).unwrap();
+        assert!(frame.iter().all(|sample| sample.is_finite()));
     }
 
     #[cfg(all(feature = "sonora-aec", not(feature = "audio-proc")))]

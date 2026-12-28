@@ -27,7 +27,7 @@
 //! ```
 //!
 //! The defaults include CPAL devices, SRTP support and Rust Opus.
-//! The optional `opus-libopus` backend requires CMake. Desktop echo cancellation is opt-in via `audio-proc`.
+//! The optional `opus-libopus` backend requires CMake. Desktop echo cancellation is opt-in via `audio-proc` or experimental `sonora-aec`.
 //! For feature combinations, native dependencies and runnable local examples,
 //! see the [project guide](https://github.com/5060-Solutions/rtp-engine#quick-start).
 
