@@ -5,7 +5,8 @@ A published, stable GitHub release in [5060-Solutions/rtp-engine](https://github
 ## Resolve the Opus dependency before tagging
 
 The FEC branch uses a Git revision. Cargo removes Git sources when publishing.
-The upstream 0.3.0 package lacks the FEC controls, so substituting that version
+Upstream 0.3.2 includes FEC but lacks encoder complexity, bandwidth limits and
+packet duration inspection. Substituting that version
 would break consumers. Keep the pin for application builds until a compatible
 registry release exists.
 
@@ -16,7 +17,7 @@ the doctests and verifies a local package. It never uploads anything. The
 package name and version are candidates only.
 
 If the fork is approved and published, replace the Git dependency with
-`kodecs-opus = { package = "rtp-engine-opus", version = "=0.3.0", optional = true }`
+`kodecs-opus = { package = "rtp-engine-opus", version = "=0.3.2", optional = true }`
 using the actual released version. Update CI's package name checks and remove
 the staging step. Regenerate the lockfile, rerun both Opus backends, and verify
 `cargo package --locked` from a clean checkout before tagging.

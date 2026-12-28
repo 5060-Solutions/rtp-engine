@@ -130,7 +130,7 @@ chrono = "0.4"
 
 
 # Opus codec (optional)
-kodecs-opus = { git = "https://github.com/5060-Solutions/kodecs.git", rev = "5c1b353a8e58c4ed2734d9882cc9fc13a3a86eb7", optional = true }
+kodecs-opus = { git = "https://github.com/5060-Solutions/kodecs.git", rev = "4c05ef74b99bcf33efda8a9a8131beadabf8b0b1", optional = true }
 # Optional reference libopus 1.6, built from source (see codec/opus_codec.rs).
 bytemuck = { version = "1", optional = true }
 opusic-c = { version = "1.6.1", optional = true }
